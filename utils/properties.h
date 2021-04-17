@@ -145,6 +145,7 @@ class Properties {
 
   static auto IgnoreDrmMasterFailure() -> bool;
   static auto DelayedEdidRecoveryMs() -> int;
+  static auto ShouldAvoidUsingAlphaBitsForFramebuffer() -> bool;
 };
 
 }  // namespace android::drm_hwcomposer
