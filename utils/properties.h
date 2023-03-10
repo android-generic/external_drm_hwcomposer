@@ -158,6 +158,12 @@ class Properties {
   static auto GetEdidOverridePath(const std::string &conn) -> std::string;
   static auto GetPortOverride(std::string conn) -> long;
   static auto GetPrimaryDisplay() -> std::string;
+
+  /*
+   * Force a display mode (<xres>x<yres>[@<refreshrate>]) via
+   * debug.drm.mode.force.
+   */
+  static auto ForceMode() -> std::string;
 };
 
 }  // namespace android::drm_hwcomposer

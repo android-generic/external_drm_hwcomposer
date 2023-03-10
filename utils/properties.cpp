@@ -477,4 +477,8 @@ auto Properties::GetPrimaryDisplay() -> std::string {
   return {disp};
 }
 
+auto Properties::ForceMode() -> std::string {
+  return GetStringProperty("debug.drm.mode.force", "");
+}
+
 }  // namespace android::drm_hwcomposer

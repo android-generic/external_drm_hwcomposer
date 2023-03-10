@@ -23,6 +23,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cinttypes>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -44,6 +45,7 @@
 #include "drm/DrmProperty.h"
 #include "drm/DrmUnique.h"
 #include "utils/log.h"
+#include "utils/properties.h"
 
 #ifndef DRM_MODE_CONNECTOR_SPI
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
@@ -58,6 +60,122 @@
 namespace android::drm_hwcomposer {
 
 constexpr size_t kTypesCount = 21;
+
+namespace {
+
+struct ForcedMode {
+  uint32_t xres = 0;
+  uint32_t yres = 0;
+  uint32_t rate = 0;
+};
+
+std::optional<ForcedMode> ParseForceMode(std::string_view value) {
+  if (value.empty()) {
+    return std::nullopt;
+  }
+
+  auto parse_u32 = [](std::string_view sv, uint32_t &out) -> bool {
+    if (sv.empty()) {
+      return false;
+    }
+    const char *begin = sv.data();
+    const char *end = begin + sv.size();
+    auto [ptr, ec] = std::from_chars(begin, end, out);
+    return ec == std::errc() && ptr == end && out > 0;
+  };
+
+  // Format: <xres>x<yres>[@<refreshrate>]
+  const size_t x_pos = value.find_first_of("xX");
+  if (x_pos == std::string_view::npos) {
+    return std::nullopt;
+  }
+
+  ForcedMode forced{};
+  if (!parse_u32(value.substr(0, x_pos), forced.xres)) {
+    return std::nullopt;
+  }
+
+  const std::string_view rest = value.substr(x_pos + 1);
+  const size_t at_pos = rest.find('@');
+  if (at_pos == std::string_view::npos) {
+    if (!parse_u32(rest, forced.yres)) {
+      return std::nullopt;
+    }
+    return forced;
+  }
+
+  if (!parse_u32(rest.substr(0, at_pos), forced.yres) ||
+      !parse_u32(rest.substr(at_pos + 1), forced.rate)) {
+    return std::nullopt;
+  }
+  return forced;
+}
+
+void PopulateModes(const drmModeConnector &conn, std::vector<DrmMode> &modes) {
+  modes.clear();
+  for (int i = 0; i < conn.count_modes; ++i) {
+    drmModeModeInfo raw_mode = *std::next(conn.modes, i);
+    bool exists = false;
+    for (const DrmMode &mode : modes) {
+      if (mode == raw_mode) {
+        exists = true;
+        break;
+      }
+    }
+    if (!exists) {
+      modes.emplace_back(&raw_mode);
+    }
+  }
+
+  if (modes.empty()) {
+    return;
+  }
+
+  const std::string force_mode_prop = Properties::ForceMode();
+  if (force_mode_prop.empty()) {
+    return;
+  }
+
+  const auto forced = ParseForceMode(force_mode_prop);
+  if (!forced) {
+    ALOGW(
+        "Invalid force mode property value '%s'; expected "
+        "<xres>x<yres>[@<rate>]",
+        force_mode_prop.c_str());
+    return;
+  }
+
+  std::vector<DrmMode> forced_modes;
+  for (const DrmMode &mode : modes) {
+    const auto &raw = mode.GetRawMode();
+    const long rounded_rate = std::lround(mode.GetVRefresh());
+    const bool rate_matches = forced->rate == 0 ||
+                              (rounded_rate > 0 &&
+                               static_cast<uint32_t>(rounded_rate) ==
+                                   forced->rate) ||
+                              raw.vrefresh == forced->rate;
+    if (raw.hdisplay == forced->xres && raw.vdisplay == forced->yres &&
+        rate_matches) {
+      forced_modes.push_back(mode);
+    }
+  }
+
+  if (forced_modes.empty()) {
+    ALOGW("Forced mode %" PRIu32 "x%" PRIu32 "@%" PRIu32
+          "Hz not found for connector %" PRIu32 "; keeping all %zu modes",
+          forced->xres, forced->yres, forced->rate, conn.connector_id,
+          modes.size());
+    return;
+  }
+
+  ALOGI("Forcing mode %" PRIu32 "x%" PRIu32 "@%" PRIu32
+        "Hz for connector %" PRIu32 " (%zu mode(s))",
+        forced->xres, forced->yres, forced->rate, conn.connector_id,
+        forced_modes.size());
+  modes = std::move(forced_modes);
+}
+
+}  // namespace
 
 auto DrmConnector::GetConnectorProperty(const char *prop_name,
                                         DrmProperty *property,
@@ -230,20 +348,7 @@ auto DrmConnector::Init() -> bool {
   // drmModeGetConnector(). Seed modes_ from that initial mode list so
   // ResourceManager::Init() does not have to issue a redundant
   // drmModeGetConnector() EDID probe for every connected display at startup.
-  modes_.clear();
-  for (int i = 0; i < connector_->count_modes; ++i) {
-    drmModeModeInfo raw_mode = *std::next(connector_->modes, i);
-    bool exists = false;
-    for (const DrmMode &mode : modes_) {
-      if (mode == raw_mode) {
-        exists = true;
-        break;
-      }
-    }
-    if (!exists) {
-      modes_.emplace_back(&raw_mode);
-    }
-  }
+  PopulateModes(*connector_, modes_);
 
   return !IsDeleted();
 }
@@ -415,20 +520,7 @@ auto DrmConnector::ProbeModesAndPropertiesOffLock() -> ProbedState {
     return probed;
   }
 
-  for (int i = 0; i < conn->count_modes; ++i) {
-    drmModeModeInfo raw_mode = *std::next(conn->modes, i);
-    bool exists = false;
-    for (const DrmMode &mode : probed.modes) {
-      if (mode == raw_mode) {
-        exists = true;
-        break;
-      }
-    }
-
-    if (!exists) {
-      probed.modes.emplace_back(&raw_mode);
-    }
-  }
+  PopulateModes(*conn, probed.modes);
 
   const int link_err = drm_->GetProperty(id, DRM_MODE_OBJECT_CONNECTOR,
                                          "link-status",
