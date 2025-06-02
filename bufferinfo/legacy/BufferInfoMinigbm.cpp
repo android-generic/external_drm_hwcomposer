@@ -17,6 +17,7 @@
 #include "BufferInfoMinigbm.h"
 
 #include <cutils/native_handle.h>
+#include <drm/drm_fourcc.h>
 
 #include <cerrno>
 #include <cstdint>
@@ -26,6 +27,7 @@
 #include "bufferinfo/BufferInfo.h"
 #include "bufferinfo/BufferInfoGetter.h"
 #include "utils/log.h"
+#include "utils/properties.h"
 
 namespace android::drm_hwcomposer {
 
@@ -94,6 +96,9 @@ auto BufferInfoMinigbm::GetBoInfo(buffer_handle_t handle)
   bi.height = height;
 
   bi.format = info.drm_fourcc;
+  if (Properties::ShouldAvoidUsingAlphaBitsForFramebuffer() &&
+      bi.format == DRM_FORMAT_ABGR8888)
+    bi.format = DRM_FORMAT_XBGR8888;
 
   for (int i = 0; i < info.num_fds; i++) {
     bi.modifiers[i] = info.modifier;
