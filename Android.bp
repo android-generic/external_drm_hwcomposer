@@ -38,7 +38,7 @@ cc_defaults {
     ],
 
     static_libs: [
-        "libdisplay_info",
+        "libdisplay_info_upstream",
         "libmath",
     ],
 
