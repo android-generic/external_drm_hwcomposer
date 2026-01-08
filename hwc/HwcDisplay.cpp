@@ -21,8 +21,11 @@
 #include <cutils/trace.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_mode.h>
+#include <fcntl.h>
 #include <sync/sync.h>
+#include <sys/stat.h>
 #include <ui/ColorSpace.h>
+#include <unistd.h>
 #include <utils/Trace.h>
 #include <xf86drmMode.h>
 
@@ -837,6 +840,10 @@ auto HwcDisplay::GetRawEdid() const -> std::vector<uint8_t> {
     return {};
   }
 
+  if (!edid_override_.empty()) {
+    return edid_override_;
+  }
+
   auto *connector = GetPipe().connector->Get();
   auto blob = connector->GetEdidBlob();
   if (!blob || blob->length == 0) {
@@ -1306,6 +1313,8 @@ void HwcDisplay::Deinit() {
   }
   ClearDeferredBootAnimCleanup();
   edid_wrapper_.reset();
+  edid_override_.clear();
+  edid_override_.shrink_to_fit();
   link_recovery_modeset_required_ = false;
   defer_commits_until_power_on_ = false;
   clear_hdcp_on_next_commit_ = false;
@@ -1593,9 +1602,35 @@ bool HwcDisplay::Init() {
                                                   kHdcpRetryTimeout);
     }
 
+    edid_override_.clear();
+    std::string edid_file = Properties::GetEdidOverridePath(
+        pipeline_->connector->Get()->GetName());
+    if (!edid_file.empty()) {
+      std::string edid_path = "/vendor/firmware/" + edid_file;
+      int fd = open(edid_path.c_str(), O_RDONLY);
+      if (fd >= 0) {
+        struct stat file_status{};
+        if (fstat(fd, &file_status) == 0 && S_ISREG(file_status.st_mode) &&
+            file_status.st_size > 0) {
+          edid_override_.resize(static_cast<size_t>(file_status.st_size));
+          ssize_t bytes_read = read(fd, edid_override_.data(),
+                                    edid_override_.size());
+          if (bytes_read < 0 ||
+              static_cast<size_t>(bytes_read) != edid_override_.size()) {
+            edid_override_.clear();
+            edid_override_.shrink_to_fit();
+          }
+        }
+        close(fd);
+      }
+    }
+
 #if HAS_LIBDISPLAY_INFO
-    edid_wrapper_ = LibdisplayEdidWrapper::Create(
-        pipeline_->connector->Get()->GetEdidBlob());
+    edid_wrapper_ = LibdisplayEdidWrapper::Create(edid_override_);
+    if (!edid_wrapper_) {
+      edid_wrapper_ = LibdisplayEdidWrapper::Create(
+          pipeline_->connector->Get()->GetEdidBlob());
+    }
     if (!edid_wrapper_) {
       ALOGW("Failed to create a LibdisplayInfo parser.");
     }

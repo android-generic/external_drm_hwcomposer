@@ -147,6 +147,7 @@ class Properties {
   static auto DelayedEdidRecoveryMs() -> int;
   static auto ShouldAvoidUsingAlphaBitsForFramebuffer() -> bool;
   static auto ShouldDisablePlanes() -> bool;
+  static auto GetEdidOverridePath(const std::string &conn) -> std::string;
 };
 
 }  // namespace android::drm_hwcomposer
