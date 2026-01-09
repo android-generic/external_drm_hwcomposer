@@ -862,6 +862,10 @@ auto HwcDisplay::GetPort() const -> uint8_t {
 
   auto *connector = GetPipe().connector->Get();
 
+  auto port = Properties::GetPortOverride(connector->GetName());
+  if (port >= 0)
+    return static_cast<uint8_t>(port);
+  
   constexpr uint8_t kDrmDeviceBitShift = 6U;
   constexpr uint8_t kDrmDeviceBitMask = 0xC0;
   constexpr uint8_t kConnectorBitMask = 0x3F;
