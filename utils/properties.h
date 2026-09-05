@@ -145,6 +145,8 @@ class Properties {
 
   static auto IgnoreDrmMasterFailure() -> bool;
   static auto DelayedEdidRecoveryMs() -> int;
+  static auto EnableBacklightControl() -> bool;
+
   static auto ShouldAvoidUsingAlphaBitsForFramebuffer() -> bool;
   static auto ShouldDisablePlanes() -> bool;
   static auto GetEdidOverridePath(const std::string &conn) -> std::string;
