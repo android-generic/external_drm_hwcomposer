@@ -1239,8 +1239,9 @@ bool HwcDisplay::GetDisplayEnabled() const {
   return GetPipe().atomic_state_manager->IsActive();
 }
 
-bool HwcDisplay::SetPipeline(std::shared_ptr<DrmDisplayPipeline> pipeline) {
-  if (pipeline_ == nullptr || pipeline == nullptr) {
+bool HwcDisplay::SetPipeline(std::shared_ptr<DrmDisplayPipeline> pipeline,
+                             bool preserve_config) {
+  if (!preserve_config || pipeline_ == nullptr || pipeline == nullptr) {
     staged_mode_config_id_.reset();
     active_config_id_ = 0;
   }

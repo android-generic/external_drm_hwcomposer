@@ -349,6 +349,30 @@ void DrmHwc::NotifyHdcpTermination(
   }
 }
 
+void DrmHwc::NotifyDisplayModesChanged(
+    std::shared_ptr<DrmDisplayPipeline> pipeline) {
+  std::scoped_lock lock(displays_mutex_);
+
+  const auto itr_handle = display_handles_.find(pipeline);
+  if (itr_handle == display_handles_.end()) {
+    ALOGE("%s, can't find the display, pipeline: %p", __func__, pipeline.get());
+    return;
+  }
+
+  const auto handle = itr_handle->second;
+  auto *display = GetMutableDisplayLocked(handle);
+  if (display == nullptr) {
+    ALOGE("%s, display is null for handle: %" PRIu64, __func__, handle);
+    return;
+  }
+
+  // Regenerates the configs and queues a connected event, which the client
+  // handles as a reconnect of a known display. Do not preserve the previous
+  // config so the new preferred mode (e.g. resized virtual display) is
+  // selected.
+  display->SetPipeline(std::move(pipeline), /*preserve_config=*/false);
+}
+
 void DrmHwc::QueueLogRefreshRateChanges() {
   refresh_rates_reporter_queue_.Add([this]() { LogRefreshRateChanges(); });
 }

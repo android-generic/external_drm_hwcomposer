@@ -129,7 +129,8 @@ class HwcDisplay : public ICompositorDisplay {
       const HwcLayer &cursor_layer) const override;
 
   /* SetPipeline should be carefully used only by DrmHwcTwo hotplug handlers */
-  bool SetPipeline(std::shared_ptr<DrmDisplayPipeline> pipeline);
+  bool SetPipeline(std::shared_ptr<DrmDisplayPipeline> pipeline,
+                   bool preserve_config = true);
 
   CommitStatus TestComposition(
       CompositionPlanner::ValidatedComposition &composition) const override;

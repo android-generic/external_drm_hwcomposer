@@ -19,6 +19,7 @@
 #include <android-base/strings.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -40,6 +41,7 @@
 #include "drm/DrmConnector.h"
 #include "drm/DrmDevice.h"
 #include "drm/DrmDisplayPipeline.h"
+#include "drm/DrmMode.h"
 #include "drm/UEventListener.h"
 #include "utils/UEvent.h"
 #if HAS_LIBDISPLAY_INFO
@@ -51,6 +53,14 @@
 namespace android::drm_hwcomposer {
 
 namespace {
+
+auto SameModes(const std::vector<DrmMode> &a, const std::vector<DrmMode> &b)
+    -> bool {
+  return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                    [](const DrmMode &x, const DrmMode &y) {
+                      return x == y.GetRawMode();
+                    });
+}
 
 // Quirk flags for connectors identified via EDID manufacturer ID.
 enum ConnectorQuirk : uint32_t {
@@ -587,6 +597,9 @@ bool ResourceManager::HandleUEventHotplug(const UEventHotplugEvent &event) {
       }
       std::set<DrmConnector *> probed_connector_set;
       std::set<DrmConnector *> cp_updated_set;
+      std::set<DrmConnector *> modes_changed_set;
+      const bool
+          reconnect_on_modes_change = Properties::ReconnectOnModesChange();
       for (auto &res : results) {
         if (res.probed_resources.had_probe_error) {
           needs_settle_reprobe = true;
@@ -603,6 +616,10 @@ bool ResourceManager::HandleUEventHotplug(const UEventHotplugEvent &event) {
             }
             continue;
           }
+          const bool track_modes = reconnect_on_modes_change &&
+                                   attached_pipelines_.count(entry.conn) != 0;
+          const auto old_modes = track_modes ? entry.conn->GetModes()
+                                             : std::vector<DrmMode>{};
           const bool cp_updated = entry.state.content_protection_updated;
           const int apply_ret = entry.conn->ApplyProbedState(
               std::move(entry.state));
@@ -612,6 +629,9 @@ bool ResourceManager::HandleUEventHotplug(const UEventHotplugEvent &event) {
             probed_connector_set.insert(entry.conn);
             if (cp_updated) {
               cp_updated_set.insert(entry.conn);
+            }
+            if (track_modes && !SameModes(old_modes, entry.conn->GetModes())) {
+              modes_changed_set.insert(entry.conn);
             }
           }
         }
@@ -624,7 +644,7 @@ bool ResourceManager::HandleUEventHotplug(const UEventHotplugEvent &event) {
         DetachStalePipelines(stale_connectors);
       }
       if (UpdateFrontendDisplays(/*update_modes=*/false, &probed_connector_set,
-                                 &cp_updated_set)) {
+                                 &cp_updated_set, &modes_changed_set)) {
         needs_settle_reprobe = true;
       }
     }
@@ -669,9 +689,13 @@ void ResourceManager::FlushDeferredHotplug() {
 
 bool ResourceManager::UpdateFrontendDisplays(
     bool update_modes, const std::set<DrmConnector *> *scoped_status_connectors,
-    const std::set<DrmConnector *> *content_protection_updated_connectors) {
+    const std::set<DrmConnector *> *content_protection_updated_connectors,
+    const std::set<DrmConnector *> *modes_changed_connectors) {
   auto ordered_connectors = GetOrderedConnectors();
   bool needs_settle_reprobe = false;
+  std::set<DrmConnector *> local_modes_changed;
+  const bool reconnect_on_modes_change = update_modes &&
+                                         Properties::ReconnectOnModesChange();
 
   // Pass 1: Update modes and properties on all connectors (when requested)
   // first.
@@ -679,9 +703,16 @@ bool ResourceManager::UpdateFrontendDisplays(
     if (conn == nullptr) {
       continue;
     }
-    if (update_modes &&
-        (conn->UpdateModesAndProperties() != 0 || conn->IsDeleted())) {
-      needs_settle_reprobe = true;
+    if (update_modes) {
+      const bool track_modes = reconnect_on_modes_change &&
+                               attached_pipelines_.count(conn) != 0;
+      const auto old_modes = track_modes ? conn->GetModes()
+                                         : std::vector<DrmMode>{};
+      if (conn->UpdateModesAndProperties() != 0 || conn->IsDeleted()) {
+        needs_settle_reprobe = true;
+      } else if (track_modes && !SameModes(old_modes, conn->GetModes())) {
+        local_modes_changed.insert(conn);
+      }
     }
   }
 
@@ -708,9 +739,12 @@ bool ResourceManager::UpdateFrontendDisplays(
                                     nullptr &&
                                 content_protection_updated_connectors->count(
                                     conn) != 0;
+    const bool modes_changed = (modes_changed_connectors != nullptr &&
+                                modes_changed_connectors->count(conn) != 0) ||
+                               local_modes_changed.count(conn) != 0;
     ProcessHotplugForConnector(conn, /*update_modes=*/false,
                                refresh_status_props, check_status_props,
-                               cp_was_updated);
+                               cp_was_updated, modes_changed);
     if (conn->IsUnknownConnection() ||
         (conn->IsConnected() && attached_pipelines_.count(conn) == 0 &&
          FindAttachedSiblingTileConnector(conn) == nullptr)) {
@@ -721,17 +755,22 @@ bool ResourceManager::UpdateFrontendDisplays(
   return needs_settle_reprobe;
 }
 
-void ResourceManager::ProcessHotplugForConnector(DrmConnector *conn,
-                                                 bool update_modes,
-                                                 bool refresh_status_props,
-                                                 bool check_status_props,
-                                                 bool cp_was_updated) {
+void ResourceManager::ProcessHotplugForConnector(
+    DrmConnector *conn, bool update_modes, bool refresh_status_props,
+    bool check_status_props, bool cp_was_updated, bool modes_changed) {
   if (conn == nullptr) {
     return;
   }
 
   if (update_modes) {
-    conn->UpdateModesAndProperties();
+    const bool track_modes = attached_pipelines_.count(conn) != 0 &&
+                             Properties::ReconnectOnModesChange();
+    const auto old_modes = track_modes ? conn->GetModes()
+                                       : std::vector<DrmMode>{};
+    if (conn->UpdateModesAndProperties() == 0 && !conn->IsDeleted() &&
+        track_modes && !SameModes(old_modes, conn->GetModes())) {
+      modes_changed = true;
+    }
   }
   auto connected = conn->IsConnected();
   auto it = attached_pipelines_.find(conn);
@@ -801,6 +840,13 @@ void ResourceManager::ProcessHotplugForConnector(DrmConnector *conn,
         } else {
           frontend_interface_->NotifyDisplayLinkStatus(attached_it->second);
         }
+      } else if (modes_changed && !conn->GetModes().empty() &&
+                 Properties::ReconnectOnModesChange()) {
+        // An empty list may be transient right after the uevent: do not
+        // reconnect.
+        ALOGI("Modes of connector %s changed, reconnecting",
+              conn->GetName().c_str());
+        frontend_interface_->NotifyDisplayModesChanged(attached_it->second);
       } else {
         frontend_interface_->NotifyDisplayConnected(attached_it->second);
       }

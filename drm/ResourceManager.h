@@ -61,6 +61,8 @@ class PipelineToFrontendBindingInterface {
       std::shared_ptr<DrmDisplayPipeline> pipeline) = 0;
   virtual void NotifyHdcpTermination(
       std::shared_ptr<DrmDisplayPipeline> pipeline) = 0;
+  virtual void NotifyDisplayModesChanged(
+      std::shared_ptr<DrmDisplayPipeline> pipeline) = 0;
   virtual void FlushHotplugEvents() = 0;
   [[nodiscard]] virtual bool IsEarlyBootAnimationActive() const {
     return false;
@@ -146,11 +148,13 @@ class ResourceManager {
       bool update_modes = true,
       const std::set<DrmConnector *> *scoped_status_connectors = nullptr,
       const std::set<DrmConnector *> *content_protection_updated_connectors =
-          nullptr);
+          nullptr,
+      const std::set<DrmConnector *> *modes_changed_connectors = nullptr);
   void ProcessHotplugForConnector(DrmConnector *conn, bool update_modes = true,
                                   bool refresh_status_props = true,
                                   bool check_status_props = true,
-                                  bool cp_was_updated = false);
+                                  bool cp_was_updated = false,
+                                  bool modes_changed = false);
   void DetachConnector(DrmConnector *conn, bool update_modes = true);
   void DetachStalePipelines(
       const std::vector<std::unique_ptr<DrmConnector>> &stale_connectors);
