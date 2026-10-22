@@ -21,6 +21,7 @@
 #include <atomic>
 #include <optional>
 #include <sstream>
+#include <thread>
 
 #include "HwcDisplayConfigs.h"
 #include "compositor/DisplayInfo.h"
@@ -248,6 +249,14 @@ class HwcDisplay {
    * first attach still HOTPLUGs and Update()s modes.
    */
   bool retained_physical_configs_for_headless_ = false;
+
+  /* Primary only: DRM master dropped so fbcon can draw a text VT
+   * (Ctrl+Alt+F1-F6), taken back when SurfaceFlinger powers the display on.
+   */
+  std::atomic_bool vt_master_dropped_{false};
+  std::thread vt_watch_;
+  void WatchForTextVt();
+  void ReturnFromTextVt();
 
   std::unique_ptr<Backend> backend_;
   std::shared_ptr<FlatteningController> flatcon_;
