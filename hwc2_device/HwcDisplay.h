@@ -19,7 +19,9 @@
 
 #include <hardware/hwcomposer2.h>
 
+#include <atomic>
 #include <optional>
+#include <thread>
 
 #include "HwcDisplayConfigs.h"
 #include "compositor/LayerData.h"
@@ -206,6 +208,14 @@ class HwcDisplay {
   uint32_t staged_mode_config_id_{};
 
   DrmDisplayPipeline *pipeline_{};
+
+  /* Primary only: DRM master dropped so fbcon can draw a text VT
+   * (Ctrl+Alt+F1-F6), taken back when SurfaceFlinger powers the display on.
+   */
+  std::atomic_bool vt_master_dropped_{false};
+  std::thread vt_watch_;
+  void WatchForTextVt();
+  void ReturnFromTextVt();
 
   std::unique_ptr<Backend> backend_;
 

@@ -19,6 +19,15 @@
 
 #include "HwcDisplay.h"
 
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <linux/vt.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <xf86drm.h>
+
 #include "DrmHwcTwo.h"
 #include "backend/Backend.h"
 #include "backend/BackendManager.h"
@@ -100,7 +109,116 @@ HwcDisplay::HwcDisplay(hwc2_display_t handle, HWC2::DisplayType type,
   // clang-format on
 }
 
-HwcDisplay::~HwcDisplay() = default;
+HwcDisplay::~HwcDisplay() {
+  if (vt_watch_.joinable()) {
+    vt_watch_.join();
+  }
+}
+
+namespace {
+
+constexpr int kAndroidVt = 7;
+
+/* Unbinds fbcon and makes the graphics VT active again. vtcon1/bind is
+ * root-writable only, so init does the unbind on request.
+ */
+void ReclaimGraphicsVt(int vt_num) {
+  property_set("vendor.hwc.drm.reclaim_vt", "1");
+  for (int i = 0; i < 50; i++) {
+    int bind_rd = open("/sys/class/vtconsole/vtcon1/bind", O_RDONLY | O_CLOEXEC);
+    if (bind_rd >= 0) {
+      char val = '1';
+      if (read(bind_rd, &val, 1) == 1 && val == '0') {
+        close(bind_rd);
+        break;
+      }
+      close(bind_rd);
+    }
+    usleep(10000);
+  }
+
+  /* The composer is in group system (/dev/tty0 is 0660 root system). */
+  int fd = open("/dev/tty0", O_RDWR | O_CLOEXEC);
+  if (fd < 0) {
+    ALOGW("ReclaimGraphicsVt: cannot open /dev/tty0 (%s)", strerror(errno));
+    return;
+  }
+  if (ioctl(fd, VT_ACTIVATE, vt_num) < 0) {
+    ALOGW("ReclaimGraphicsVt: VT_ACTIVATE %d failed: %s", vt_num,
+          strerror(errno));
+  } else if (ioctl(fd, VT_WAITACTIVE, vt_num) < 0) {
+    ALOGW("ReclaimGraphicsVt: VT_WAITACTIVE %d failed: %s", vt_num,
+          strerror(errno));
+  }
+  close(fd);
+}
+
+/* The active VT number, or -1 if it cannot be read. */
+int ReadActiveVt() {
+  int fd = open("/sys/class/tty/tty0/active", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return -1;
+  }
+  char buf[16] = {};
+  const ssize_t len = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  int vt = -1;
+  if (len > 0 && sscanf(buf, "tty%d", &vt) != 1) {
+    vt = -1;
+  }
+  return vt;
+}
+
+}  // namespace
+
+/* SurfaceFlinger powers the primary off on a VT release and only then acks
+ * it (VT_RELDISP), so the switch cannot have happened yet inside SetPowerMode.
+ * Watch briefly afterwards; a plain screen-off leaves VT 7 active and ends the
+ * watch. On a text VT fbcon needs the CRTC, which it cannot modeset while we
+ * hold DRM master.
+ */
+void HwcDisplay::WatchForTextVt() {
+  if (vt_watch_.joinable()) {
+    vt_watch_.join();
+  }
+  const int fd = GetPipe().device->GetFd();
+  vt_watch_ = std::thread([this, fd]() {
+    for (int i = 0; i < 20; i++) {
+      usleep(50000);
+      const int vt = ReadActiveVt();
+      if (vt == kAndroidVt) {
+        continue;
+      }
+      if (vt > 0) {
+        if (drmDropMaster(fd) == 0) {
+          vt_master_dropped_ = true;
+          /* init rebinds fbcon, which makes it take the CRTC now. */
+          property_set("vendor.hwc.drm.vt_text", "1");
+          ALOGI("VT %d active; dropped DRM master for fbcon", vt);
+        } else {
+          ALOGW("VT %d active but drmDropMaster failed: %s", vt,
+                strerror(errno));
+        }
+      }
+      return;
+    }
+  });
+}
+
+void HwcDisplay::ReturnFromTextVt() {
+  if (vt_watch_.joinable()) {
+    vt_watch_.join();
+  }
+  if (!vt_master_dropped_.exchange(false)) {
+    return;
+  }
+  if (drmSetMaster(GetPipe().device->GetFd()) != 0) {
+    ALOGW("drmSetMaster after text VT failed: %s", strerror(errno));
+  }
+  /* fbcon drew over the CRTC; unbind it before the next frame's modeset. */
+  ReclaimGraphicsVt(kAndroidVt);
+  ALOGI("Back on VT %d; DRM master reacquired", kAndroidVt);
+}
 
 void HwcDisplay::SetPipeline(DrmDisplayPipeline *pipeline) {
   Deinit();
@@ -686,7 +804,11 @@ HWC2::Error HwcDisplay::SetPowerMode(int32_t mode_in) {
     return HWC2::Error::None;
   }
 
+  const bool is_primary = handle_ == kPrimaryDisplay;
   if (a_args.active) {
+    if (is_primary) {
+      ReturnFromTextVt();
+    }
     /*
      * Setting the display to active before we have a composition
      * can break some drivers, so skip setting a_args.active to
@@ -702,6 +824,9 @@ HWC2::Error HwcDisplay::SetPowerMode(int32_t mode_in) {
   if (err) {
     ALOGE("Failed to apply the dpms composition err=%d", err);
     return HWC2::Error::BadParameter;
+  }
+  if (is_primary) {
+    WatchForTextVt();
   }
   return HWC2::Error::None;
 }
