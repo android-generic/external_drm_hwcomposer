@@ -805,9 +805,16 @@ HWC2::Error HwcDisplay::SetPowerMode(int32_t mode_in) {
   }
 
   const bool is_primary = handle_ == kPrimaryDisplay;
+  /* a_args.active is an optional, so Off lands here as well as On and never
+   * reaches the commit below; the text-VT watch has to start on this path.
+   */
   if (a_args.active) {
     if (is_primary) {
-      ReturnFromTextVt();
+      if (*a_args.active) {
+        ReturnFromTextVt();
+      } else {
+        WatchForTextVt();
+      }
     }
     /*
      * Setting the display to active before we have a composition
