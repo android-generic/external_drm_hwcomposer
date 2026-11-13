@@ -72,6 +72,7 @@ class DrmHwcTwo : public PipelineToFrontendBindingInterface {
                               uint32_t vsync_period) const;
   void SendVsyncPeriodTimingChangedEventToClient(hwc2_display_t displayid,
                                                  int64_t timestamp) const;
+  void SendRefreshEventToClient(hwc2_display_t displayid);
 
  private:
   void SendHotplugEventToClient(hwc2_display_t displayid, bool connected);

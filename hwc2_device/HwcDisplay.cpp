@@ -221,13 +221,45 @@ void HwcDisplay::ReturnFromTextVt() {
 }
 
 void HwcDisplay::SetPipeline(DrmDisplayPipeline *pipeline) {
+  const bool had_pipeline = pipeline_ != nullptr;
+  const bool is_primary = handle_ == kPrimaryDisplay;
+  const bool leaving_retained_headless = is_primary && !had_pipeline &&
+                                         pipeline != nullptr &&
+                                         retained_physical_configs_for_headless_;
+
   Deinit();
 
   pipeline_ = pipeline;
 
-  if (pipeline != nullptr || handle_ == kPrimaryDisplay) {
+  if (pipeline != nullptr || is_primary) {
+    if (leaving_retained_headless) {
+      ReclaimGraphicsVt(kAndroidVt);
+    }
     Init();
-    hwc2_->ScheduleHotplugEvent(handle_, /*connected = */ true);
+    /* The primary stays connected across unplug/replug. Re-firing HOTPLUG
+     * CONNECTED here reconnects the display in SurfaceFlinger, which on
+     * Android 17 stops presenting and trips the system_server Watchdog. Keep
+     * the configs (ChosePreferredConfig) and only ask for a refresh.
+     */
+    const bool entered_headless = is_primary && had_pipeline &&
+                                  pipeline_ == nullptr;
+    if (entered_headless || leaving_retained_headless) {
+      ALOGI("Primary %s headless; retaining configs, refresh only",
+            entered_headless ? "entered" : "left");
+      hwc2_->SendRefreshEventToClient(handle_);
+      if (entered_headless) {
+        /* init pauses apps like screen-off but holds a wakelock. */
+        ALOGI("Primary entered headless; requesting display suspend");
+        property_set("vendor.hwc.drm.display_suspended", "1");
+      }
+      if (leaving_retained_headless) {
+        retained_physical_configs_for_headless_ = false;
+        ALOGI("Primary left headless; requesting state-preserving UI resume");
+        property_set("vendor.hwc.drm.reattach_ui", "1");
+      }
+    } else {
+      hwc2_->ScheduleHotplugEvent(handle_, /*connected = */ true);
+    }
   } else {
     hwc2_->ScheduleHotplugEvent(handle_, /*connected = */ false);
   }
@@ -289,9 +321,25 @@ HWC2::Error HwcDisplay::Init() {
 HWC2::Error HwcDisplay::ChosePreferredConfig() {
   HWC2::Error err{};
   if (!IsInHeadlessMode()) {
-    err = configs_.Update(*pipeline_->connector->Get());
-  } else {
+    /* Reattach after a retained headless: keep the config IDs SurfaceFlinger
+     * knows. Update() regenerates them.
+     */
+    if (retained_physical_configs_for_headless_ &&
+        !configs_.hwc_configs.empty()) {
+      ALOGI("Leaving headless: retaining %zu prior config(s) (active=%u)",
+            configs_.hwc_configs.size(), configs_.active_config_id);
+    } else {
+      err = configs_.Update(*pipeline_->connector->Get());
+    }
+  } else if (configs_.hwc_configs.empty()) {
+    /* Boot with no connector: placeholder mode. */
     configs_.FillHeadless();
+    retained_physical_configs_for_headless_ = false;
+  } else {
+    /* Unplug: keep the last physical modes so WM sees no DisplayInfo change. */
+    ALOGI("Headless primary: retaining %zu prior config(s) (active=%u)",
+          configs_.hwc_configs.size(), configs_.active_config_id);
+    retained_physical_configs_for_headless_ = true;
   }
   if (!IsInHeadlessMode() && err != HWC2::Error::None) {
     return HWC2::Error::BadDisplay;

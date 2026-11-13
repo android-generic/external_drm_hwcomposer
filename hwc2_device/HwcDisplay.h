@@ -209,6 +209,12 @@ class HwcDisplay {
 
   DrmDisplayPipeline *pipeline_{};
 
+  /* Set when the primary goes headless on unplug and keeps its physical
+   * configs, so that case is told apart from a headless boot (FillHeadless),
+   * whose first attach must still hotplug and Update() its modes.
+   */
+  bool retained_physical_configs_for_headless_ = false;
+
   /* Primary only: DRM master dropped so fbcon can draw a text VT
    * (Ctrl+Alt+F1-F6), taken back when SurfaceFlinger powers the display on.
    */
