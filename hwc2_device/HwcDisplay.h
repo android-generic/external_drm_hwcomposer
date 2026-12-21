@@ -216,8 +216,8 @@ class HwcDisplay {
   bool retained_physical_configs_for_headless_ = false;
 
   /* After primary reattach, HDMI scanout is the client target on the primary
-   * plane. Layers left as DEVICE never reach the panel, which is why the
-   * Taskbar stays invisible until a later client-composition refresh.
+   * plane. Keep reporting CLIENT so SurfaceFlinger composites the Taskbar and
+   * cursor into that buffer instead of leaving them as unscanned DEVICE layers.
    */
   bool force_client_composition_ = false;
 

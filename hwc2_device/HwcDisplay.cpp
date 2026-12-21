@@ -246,7 +246,6 @@ void HwcDisplay::SetPipeline(DrmDisplayPipeline *pipeline) {
     if (entered_headless || leaving_retained_headless) {
       ALOGI("Primary %s headless; retaining configs, refresh only",
             entered_headless ? "entered" : "left");
-      hwc2_->SendRefreshEventToClient(handle_);
       if (entered_headless) {
         /* init pauses apps like screen-off but holds a wakelock. */
         ALOGI("Primary entered headless; requesting display suspend");
@@ -254,15 +253,19 @@ void HwcDisplay::SetPipeline(DrmDisplayPipeline *pipeline) {
       }
       if (leaving_retained_headless) {
         retained_physical_configs_for_headless_ = false;
-        /* Maximize recreates the Taskbar and HWC then client-composes it into
-         * the primary plane. Reattach keeps the old DEVICE Taskbar, and that
-         * overlay never reaches HDMI. Force the same client composition.
+        /* After reattach, HDMI scanout is the client target on the primary
+         * plane. SurfaceFlinger can keep treating the Taskbar as DEVICE while
+         * HWC has already accepted CLIENT, so the Taskbar is drawn into
+         * neither the client target nor an overlay. Set the flag before the
+         * refresh, and keep reporting CLIENT until SurfaceFlinger composites
+         * those layers into the buffer that is actually scanned out.
          */
         force_client_composition_ = true;
         ALOGI("Primary left headless; forcing client composition for scanout");
         ALOGI("Primary left headless; requesting state-preserving UI resume");
         property_set("vendor.hwc.drm.reattach_ui", "1");
       }
+      hwc2_->SendRefreshEventToClient(handle_);
     } else {
       hwc2_->ScheduleHotplugEvent(handle_, /*connected = */ true);
     }
@@ -394,11 +397,21 @@ HWC2::Error HwcDisplay::GetChangedCompositionTypes(uint32_t *num_elements,
 
   uint32_t num_changes = 0;
   for (std::pair<const hwc2_layer_t, HwcLayer> &l : layers_) {
-    if (l.second.IsTypeChanged()) {
+    /* After reattach, SurfaceFlinger may still have DEVICE cached even after
+     * AcceptDisplayChanges left the HWC type at CLIENT. A delta-only report
+     * then stays empty and the Taskbar never enters the client target.
+     */
+    const bool report = force_client_composition_
+                            ? l.second.GetValidatedType() ==
+                                  HWC2::Composition::Client
+                            : l.second.IsTypeChanged();
+    if (report) {
       if (layers && num_changes < *num_elements)
         layers[num_changes] = l.first;
       if (types && num_changes < *num_elements)
-        types[num_changes] = static_cast<int32_t>(l.second.GetValidatedType());
+        types[num_changes] = static_cast<int32_t>(
+            force_client_composition_ ? HWC2::Composition::Client
+                                      : l.second.GetValidatedType());
       ++num_changes;
     }
   }
@@ -924,9 +937,9 @@ HWC2::Error HwcDisplay::ValidateDisplay(uint32_t *num_types,
         ++changes;
       }
     }
-    *num_types = changes;
+    *num_types = static_cast<uint32_t>(layers_.size());
     *num_requests = 0;
-    return changes != 0 ? HWC2::Error::HasChanges : HWC2::Error::None;
+    return layers_.empty() ? HWC2::Error::None : HWC2::Error::HasChanges;
   }
 
   return backend_->ValidateDisplay(this, num_types, num_requests);
