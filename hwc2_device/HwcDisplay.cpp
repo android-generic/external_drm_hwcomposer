@@ -254,6 +254,12 @@ void HwcDisplay::SetPipeline(DrmDisplayPipeline *pipeline) {
       }
       if (leaving_retained_headless) {
         retained_physical_configs_for_headless_ = false;
+        /* Maximize recreates the Taskbar and HWC then client-composes it into
+         * the primary plane. Reattach keeps the old DEVICE Taskbar, and that
+         * overlay never reaches HDMI. Force the same client composition.
+         */
+        force_client_composition_ = true;
+        ALOGI("Primary left headless; forcing client composition for scanout");
         ALOGI("Primary left headless; requesting state-preserving UI resume");
         property_set("vendor.hwc.drm.reattach_ui", "1");
       }
@@ -908,6 +914,19 @@ HWC2::Error HwcDisplay::ValidateDisplay(uint32_t *num_types,
   for (auto &l : layers_) {
     l.second.SetPriorBufferScanOutFlag(l.second.GetValidatedType() !=
                                        HWC2::Composition::Client);
+  }
+
+  if (force_client_composition_) {
+    uint32_t changes = 0;
+    for (auto &l : layers_) {
+      l.second.SetValidatedType(HWC2::Composition::Client);
+      if (l.second.IsTypeChanged()) {
+        ++changes;
+      }
+    }
+    *num_types = changes;
+    *num_requests = 0;
+    return changes != 0 ? HWC2::Error::HasChanges : HWC2::Error::None;
   }
 
   return backend_->ValidateDisplay(this, num_types, num_requests);

@@ -215,6 +215,12 @@ class HwcDisplay {
    */
   bool retained_physical_configs_for_headless_ = false;
 
+  /* After primary reattach, HDMI scanout is the client target on the primary
+   * plane. Layers left as DEVICE never reach the panel, which is why the
+   * Taskbar stays invisible until a later client-composition refresh.
+   */
+  bool force_client_composition_ = false;
+
   /* Primary only: DRM master dropped so fbcon can draw a text VT
    * (Ctrl+Alt+F1-F6), taken back when SurfaceFlinger powers the display on.
    */
