@@ -33,6 +33,8 @@ TIDY_FILES_OVERRIDE := \
     bufferinfo/legacy/BufferInfoMinigbm.cpp:COARSE      \
     drm/DrmFbImporter.h:FINE                            \
     drm/DrmUnique.h:FINE                                \
+    hwc2_device/DrmHwcTwo.cpp:COARSE                    \
+    hwc2_device/DrmHwcTwo.h:COARSE                      \
     hwc/HwcDisplay.cpp:COARSE                           \
     hwc/HwcDisplay.h:COARSE                             \
     utils/log.h:FINE                                    \

@@ -48,6 +48,11 @@ src_common = files(
     'early_animation/EarlyBootAnimation.cpp',
 )
 
+srcs_hwc2_device = [
+    'hwc2_device/hwc2_device.cpp',
+    'hwc2_device/DrmHwcTwo.cpp',
+]
+
 deps = [
     dependency('base'),
     dependency('cutils'),
@@ -116,4 +121,5 @@ drmhwc_common = static_library(
     include_directories : inc_include,
 )
 
+subdir('hwc2_device')
 subdir('hwc3')
