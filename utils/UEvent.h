@@ -25,7 +25,9 @@
 #if defined(__BIONIC__)
 #include <asm-generic/poll.h>
 #include <asm-generic/socket.h>
+#if __has_include(<linux/eventfd.h>)
 #include <linux/eventfd.h>
+#endif
 #endif
 #include <poll.h>
 #include <sys/eventfd.h>

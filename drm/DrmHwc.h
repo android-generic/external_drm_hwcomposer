@@ -224,7 +224,7 @@ class DrmHwc : public PipelineToFrontendBindingInterface, public StatsProvider {
 
   // Protects displays_, display_handles_, last_display_handle_, and all
   // displays in displays_.
-  mutable std::shared_mutex displays_mutex_;
+  mutable SharedMutex displays_mutex_;
   std::map<DisplayHandle, std::unique_ptr<HwcDisplay>> displays_
       GUARDED_BY(displays_mutex_);
   std::map<std::shared_ptr<DrmDisplayPipeline>, DisplayHandle> display_handles_

@@ -226,7 +226,12 @@ void ResourceManager::Init() {
   const auto ctm_handling = Properties::GetCtmHandling();
 
   auto display_str = Properties::InternalDisplayNames();
-  auto display_names = base::Tokenize(display_str, ",");
+  std::vector<std::string> display_names;
+  for (auto &name : base::Split(display_str, ",")) {
+    if (!name.empty()) {
+      display_names.push_back(std::move(name));
+    }
+  }
 
   // Could be a valid path or it can have at the end of it the wildcard %
   // which means that it will try open all devices until an error is met.

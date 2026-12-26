@@ -61,14 +61,42 @@ class ScopeLockedResourceRef {
 
 namespace android::drm_hwcomposer {
 
-// Partial specializations for read/write locks of std::shared_mutex.
+// Capability-annotated wrapper around std::shared_mutex so Clang thread-safety
+// analysis works on older libc++ versions (e.g. Android 11/12/12L) where
+// std::shared_mutex lacks capability attributes.
+class CAPABILITY("mutex") SharedMutex {
+ public:
+  void lock() ACQUIRE() NO_THREAD_SAFETY_ANALYSIS {
+    mutex_.lock();
+  }
+  bool try_lock() TRY_ACQUIRE(true) NO_THREAD_SAFETY_ANALYSIS {
+    return mutex_.try_lock();
+  }
+  void unlock() RELEASE() NO_THREAD_SAFETY_ANALYSIS {
+    mutex_.unlock();
+  }
+  void lock_shared() ACQUIRE_SHARED() NO_THREAD_SAFETY_ANALYSIS {
+    mutex_.lock_shared();
+  }
+  bool try_lock_shared() TRY_ACQUIRE_SHARED(true) NO_THREAD_SAFETY_ANALYSIS {
+    return mutex_.try_lock_shared();
+  }
+  void unlock_shared() RELEASE_SHARED() NO_THREAD_SAFETY_ANALYSIS {
+    mutex_.unlock_shared();
+  }
+
+ private:
+  std::shared_mutex mutex_;
+};
+
+// Partial specializations for read/write locks of SharedMutex.
 template <class T>
 using SharedScopeLockedResource = internal::ScopeLockedResourceRef<
-    std::shared_lock<std::shared_mutex>, const T>;
+    std::shared_lock<SharedMutex>, const T>;
 
 template <class T>
 using UniqueScopeLockedResource = internal::ScopeLockedResourceRef<
-    std::unique_lock<std::shared_mutex>, T>;
+    std::unique_lock<SharedMutex>, T>;
 
 // A std::scoped_lock-like helper class to lock a shared mutex for read-only
 // accesses, annotated for Clang's thread safety analysis.
@@ -93,11 +121,11 @@ class SCOPED_CAPABILITY AnnotatedSharedScopedLock {
  */
 // clang-format off
 
-// A variant of ScopedLockAssertion that takes a std::shared_mutex and annotates
+// A variant of ScopedLockAssertion that takes a SharedMutex and annotates
 // a read-only lock.
 class SCOPED_CAPABILITY SharedScopedLockAssertion {
  public:
-  explicit SharedScopedLockAssertion(std::shared_mutex& mutex)
+  explicit SharedScopedLockAssertion(SharedMutex& mutex)
       ACQUIRE_SHARED(mutex) {
   }
 
@@ -107,11 +135,11 @@ class SCOPED_CAPABILITY SharedScopedLockAssertion {
   }
 };
 
-// A variant of ScopedLockAssertion that takes a std::shared_mutex and annotates
+// A variant of ScopedLockAssertion that takes a SharedMutex and annotates
 // a write lock.
 class SCOPED_CAPABILITY UniqueScopedLockAssertion {
  public:
-  explicit UniqueScopedLockAssertion(std::shared_mutex& mutex) ACQUIRE(mutex) {
+  explicit UniqueScopedLockAssertion(SharedMutex& mutex) ACQUIRE(mutex) {
   }
 
   // Clang thread safety analysis requires a non-trivial destructor.

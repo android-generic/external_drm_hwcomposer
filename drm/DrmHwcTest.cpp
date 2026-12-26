@@ -305,8 +305,8 @@ struct DrmHwcTest : public ::testing::Test {
       const std::unique_lock<std::mutex>
           main_lock(hwc.GetResMan().GetMainLock(), std::try_to_lock);
       main_held = !main_lock.owns_lock();
-      const std::shared_lock<std::shared_mutex>
-          displays_lock(hwc.displays_mutex_, std::try_to_lock);
+      const std::shared_lock<SharedMutex> displays_lock(hwc.displays_mutex_,
+                                                        std::try_to_lock);
       displays_held = !displays_lock.owns_lock();
     });
     probe.join();

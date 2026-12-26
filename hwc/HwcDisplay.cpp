@@ -2083,6 +2083,7 @@ void HwcDisplay::WaitForPresentTime(int64_t present_time,
 
   ATRACE_NAME("WaitForPresentTime");
 
+#ifdef ATRACE_INSTANT
   // NOLINTBEGIN
   std::stringstream oss;
   oss << "current_time: " << current_time
@@ -2095,6 +2096,7 @@ void HwcDisplay::WaitForPresentTime(int64_t present_time,
       << ((sleep_until - current_time) / 1000000.00) << "ms)";
   ATRACE_INSTANT(oss.str().c_str());
   // NOLINTEND
+#endif
 
   struct timespec sleep_until_ts{};
   constexpr int64_t kOneSecondNs = 1LL * 1000 * 1000 * 1000;

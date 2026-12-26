@@ -32,6 +32,19 @@
 #include "drm_fourcc.h"
 #include "utils/log.h"
 
+#ifndef DRM_FORMAT_XRGB16161616
+#define DRM_FORMAT_XRGB16161616 fourcc_code('X', 'R', '4', '8')
+#endif
+#ifndef DRM_FORMAT_XBGR16161616
+#define DRM_FORMAT_XBGR16161616 fourcc_code('X', 'B', '4', '8')
+#endif
+#ifndef DRM_FORMAT_ARGB16161616
+#define DRM_FORMAT_ARGB16161616 fourcc_code('A', 'R', '4', '8')
+#endif
+#ifndef DRM_FORMAT_ABGR16161616
+#define DRM_FORMAT_ABGR16161616 fourcc_code('A', 'B', '4', '8')
+#endif
+
 namespace android::drm_hwcomposer {
 
 // NOLINTNEXTLINE
