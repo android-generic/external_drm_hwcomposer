@@ -17,6 +17,9 @@
 #include "bufferinfo/GrallocBufferHandle.h"
 
 #include <cutils/native_handle.h>
+#if __has_include(<ui/Gralloc.h>)
+#include <ui/Gralloc.h>
+#endif
 #include <ui/GraphicBufferMapper.h>
 #include <utils/Errors.h>
 
@@ -26,11 +29,30 @@
 
 namespace android::drm_hwcomposer {
 
+namespace {
+
+template <typename Mapper>
+auto ImportBufferNoValidate(Mapper &mapper, buffer_handle_t handle,
+                            buffer_handle_t *out_handle, int /*unused*/)
+    -> decltype(mapper.importBufferNoValidate(handle, out_handle)) {
+  return mapper.importBufferNoValidate(handle, out_handle);
+}
+
+template <typename Mapper>
+::android::status_t ImportBufferNoValidate(Mapper &mapper,
+                                           buffer_handle_t handle,
+                                           buffer_handle_t *out_handle,
+                                           long /*unused*/) {
+  return mapper.getGrallocMapper().importBuffer(handle, out_handle);
+}
+
+}  // namespace
+
 auto GrallocBufferHandle::Create(buffer_handle_t handle)
     -> std::shared_ptr<GrallocBufferHandle> {
   buffer_handle_t imported_handle{};
-  auto result = ::android::GraphicBufferMapper::get()
-                    .importBufferNoValidate(handle, &imported_handle);
+  auto result = ImportBufferNoValidate(::android::GraphicBufferMapper::get(),
+                                       handle, &imported_handle, 0);
 
   if (result != ::android::NO_ERROR) {
     ALOGE("Failed to import buffer handle: %d", result);

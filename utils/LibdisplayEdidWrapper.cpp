@@ -21,7 +21,7 @@ extern "C" {
 #include <libdisplay-info/edid.h>
 #include <libdisplay-info/info.h>
 }
-#include <aidl/android/hardware/graphics/common/Hdr.h>
+#include <ui/GraphicTypes.h>
 
 #include <cmath>
 #include <cstdint>

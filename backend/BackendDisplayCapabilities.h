@@ -19,14 +19,14 @@
 #include <optional>
 #include <vector>
 
-#include <aidl/android/hardware/graphics/common/Hdr.h>
+#include <ui/GraphicTypes.h>
 
 #include "compositor/DisplayInfo.h"
 #include "drm/DrmMode.h"
 
 namespace android::drm_hwcomposer {
 
-using Hdr = aidl::android::hardware::graphics::common::Hdr;
+using Hdr = ::android::ui::Hdr;
 
 // Per-display capabilities associated with a DrmDisplayPipeline.
 class BackendDisplayCapabilities {

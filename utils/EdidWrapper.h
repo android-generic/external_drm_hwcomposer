@@ -32,15 +32,9 @@ extern "C" {
 #include "drm/DrmUnique.h"
 #endif  // HAS_LIBDISPLAY_INFO
 
+#include <ui/GraphicTypes.h>
+
 #include "compositor/DisplayInfo.h"
-
-namespace aidl::android::hardware::graphics::common {
-enum class Hdr;
-}  // namespace aidl::android::hardware::graphics::common
-
-namespace android::ui {
-using aidl::android::hardware::graphics::common::Hdr;
-}  // namespace android::ui
 
 namespace android::drm_hwcomposer {
 
