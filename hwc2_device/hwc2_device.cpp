@@ -17,68 +17,217 @@
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 // #define LOG_NDEBUG 0 // Uncomment to see HWC2 API calls in logcat
 
+#ifndef LOG_TAG
 #define LOG_TAG "drmhwc"
+#endif
 
-#include <cassert>
-#include <cinttypes>
-#include <memory>
-#include <optional>
+#define ATRACE_TAG (ATRACE_TAG_GRAPHICS | ATRACE_TAG_HAL)
 
 #include <cutils/native_handle.h>
 #include <hardware/hwcomposer2.h>
-#include <system/graphics-base-v1.1.h>
+#include <system/graphics.h>
 #include <ui/GraphicTypes.h>
+#include <utils/Trace.h>
 
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cinttypes>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "backend/Backend.h"
+#include "bufferinfo/BufferInfo.h"
 #include "bufferinfo/BufferInfoGetter.h"
 #include "compositor/DisplayInfo.h"
+#include "compositor/LayerData.h"
+#include "drm/DrmDevice.h"
+#include "drm/DrmFbImporter.h"
+#include "drm/DrmHwc.h"
+#include "drm/ResourceManager.h"
 #include "hwc/HwcDisplay.h"
+#include "hwc/HwcDisplayConfigs.h"
 #include "hwc/HwcLayer.h"
 #include "hwc2_device/DrmHwcTwo.h"
+#include "utils/fd.h"
 #include "utils/log.h"
 #include "utils/properties.h"
 
 namespace android::drm_hwcomposer {
 
-static int32_t ConfigErrorToHWC2(HwcDisplay::ConfigError result) {
+namespace {
+
+constexpr size_t kMaxCachedBuffers = 64;
+
+int32_t ToHwc2Error(HWC2::Error err) {
+  return static_cast<int32_t>(err);
+}
+
+int32_t ConfigErrorToHwc2(HwcDisplay::ConfigError result) {
   switch (result) {
+    case HwcDisplay::ConfigError::kBadDisplay:
+      return ToHwc2Error(HWC2::Error::BadDisplay);
     case HwcDisplay::ConfigError::kBadConfig:
-      return static_cast<int32_t>(HWC2::Error::BadConfig);
+      return ToHwc2Error(HWC2::Error::BadConfig);
     case HwcDisplay::ConfigError::kSeamlessNotAllowed:
-      return static_cast<int32_t>(HWC2::Error::SeamlessNotAllowed);
+      return ToHwc2Error(HWC2::Error::SeamlessNotAllowed);
     case HwcDisplay::ConfigError::kSeamlessNotPossible:
-      return static_cast<int32_t>(HWC2::Error::SeamlessNotPossible);
+      return ToHwc2Error(HWC2::Error::SeamlessNotPossible);
     case HwcDisplay::ConfigError::kConfigFailed:
-      return static_cast<int32_t>(HWC2::Error::BadConfig);
+      return ToHwc2Error(HWC2::Error::BadConfig);
     case HwcDisplay::ConfigError::kNone:
-      return static_cast<int32_t>(HWC2::Error::None);
+      return ToHwc2Error(HWC2::Error::None);
   }
 }
 
-/* Converts long __PRETTY_FUNCTION__ result, e.g.:
- * "int32_t android::LayerHook(hwc2_device_t *, hwc2_display_t, hwc2_layer_t,"
- * "Args...) [HookType = HWC2::Error (android::HwcLayer::*)(const native_handle"
- * "*,int), func = &android::HwcLayer::SetLayerBuffer, Args = <const
- * "native_handle, int>"
- * to the short "android::HwcLayer::SetLayerBuffer" for better logs readability
- */
-static std::string GetFuncName(const char *pretty_function) {
-  const std::string str(pretty_function);
-  const char *start = "func = &";
-  auto p1 = str.find(start);
-  p1 += strlen(start);
-  auto p2 = str.find(',', p1);
-  return str.substr(p1, p2 - p1);
+int32_t DisplayErrorToHwc2(HwcDisplay::Error err) {
+  switch (err) {
+    case HwcDisplay::Error::kNone:
+      return ToHwc2Error(HWC2::Error::None);
+    case HwcDisplay::Error::kBadParameter:
+      return ToHwc2Error(HWC2::Error::BadParameter);
+    case HwcDisplay::Error::kUnsupported:
+      return ToHwc2Error(HWC2::Error::Unsupported);
+  }
+}
+
+auto ImportFb(const HwcDisplay &display, BufferInfo &bi)
+    -> std::shared_ptr<IDrmFbIdHandle> {
+  if (display.IsInHeadlessMode()) {
+    return nullptr;
+  }
+  return std::static_pointer_cast<IDrmFbIdHandle>(
+      display.GetPipe().importer->GetOrCreateFbId(&bi));
+}
+
+// Bounded LRU cache of BufferInfo and imported DRM framebuffer handles for an
+// HWC2 layer, client target, or virtual display output buffer.
+//
+// In HWC2 (composer@2.1-2.4), ComposerResources already imports and owns the
+// gralloc buffer handles per slot, so HWC2 does not need to re-import handles
+// via GraphicBufferMapper. Entries are bound to the display's active
+// DrmFbImporter (so headless mode is never cached and pipeline swaps re-probe).
+// Failed FB imports (e.g. non-scannable virgl buffers) are also negative-cached
+// with cleared prime_fds so non-scannable buffers fall back to client
+// composition without repeating failing AddFB2 ioctls on every frame.
+class Hwc2BufferCache : public FrontendLayerBase {
+ public:
+  auto HandleNextBuffer(const HwcDisplay &display, buffer_handle_t handle,
+                        SharedFd fence) -> std::optional<HwcLayer::Buffer> {
+    if (handle == nullptr) {
+      return std::nullopt;
+    }
+
+    auto *bi_getter = BufferInfoGetter::GetInstance();
+    if (bi_getter == nullptr) {
+      ALOGE("BufferInfoGetter is not initialized");
+      return std::nullopt;
+    }
+
+    const DrmFbImporter *current_importer = display.IsInHeadlessMode()
+                                                ? nullptr
+                                                : display.GetPipe().importer;
+
+    auto unique_id = bi_getter->GetUniqueId(handle);
+    if (unique_id.has_value()) {
+      auto it = index_.find(*unique_id);
+      if (it != index_.end()) {
+        if (current_importer != nullptr &&
+            it->second->second.importer == current_importer) {
+          lru_.splice(lru_.begin(), lru_, it->second);
+          return HwcLayer::Buffer{
+              .bi = it->second->second.bi,
+              .fb = it->second->second.fb,
+              .fence = std::move(fence),
+          };
+        }
+        lru_.erase(it->second);
+        index_.erase(it);
+      }
+    }
+
+    auto bi = bi_getter->GetBoInfo(handle);
+    if (!bi.has_value()) {
+      ALOGE("Failed to get BufferInfo for handle %p", handle);
+      return std::nullopt;
+    }
+
+    auto fb = ImportFb(display, *bi);
+    if (unique_id.has_value() && current_importer != nullptr) {
+      if (lru_.size() >= kMaxCachedBuffers) {
+        index_.erase(lru_.back().first);
+        lru_.pop_back();
+      }
+      BufferInfo cached_bi = *bi;
+      if (fb == nullptr) {
+        for (int &fd : cached_bi.prime_fds) {
+          fd = -1;
+        }
+      }
+      lru_.emplace_front(*unique_id, CacheEntry{.bi = std::move(cached_bi),
+                                                .fb = fb,
+                                                .importer = current_importer});
+      index_[*unique_id] = lru_.begin();
+    }
+
+    return HwcLayer::Buffer{
+        .bi = std::move(*bi),
+        .fb = std::move(fb),
+        .fence = std::move(fence),
+    };
+  }
+
+  void Clear() {
+    index_.clear();
+    lru_.clear();
+  }
+
+ private:
+  struct CacheEntry {
+    BufferInfo bi;
+    std::shared_ptr<IDrmFbIdHandle> fb;
+    const DrmFbImporter *importer = nullptr;
+  };
+
+  using LruList = std::list<std::pair<BufferUniqueId, CacheEntry>>;
+  LruList lru_;
+  std::unordered_map<BufferUniqueId, LruList::iterator> index_;
+};
+
+auto GetHwc2BufferCache(HwcLayer &layer) -> std::shared_ptr<Hwc2BufferCache> {
+  auto frontend_private_data = layer.GetFrontendPrivateData();
+  if (!frontend_private_data) {
+    frontend_private_data = std::make_shared<Hwc2BufferCache>();
+    layer.SetFrontendPrivateData(frontend_private_data);
+  }
+  return std::static_pointer_cast<Hwc2BufferCache>(frontend_private_data);
 }
 
 class Hwc2DeviceDisplay : public FrontendDisplayBase {
  public:
   std::vector<HwcDisplay::ReleaseFence> release_fences;
   std::vector<HwcDisplay::ChangedLayer> changed_layers;
+  std::vector<ILayerId> punch_out_layers;
+  bool validated = false;
 
   int64_t next_layer_id = 1;
+
+  std::shared_ptr<Hwc2BufferCache> output_buffer_cache;
 };
 
-static auto GetHwc2DeviceDisplay(HwcDisplay &display)
+auto GetHwc2DeviceDisplay(HwcDisplay &display)
     -> std::shared_ptr<Hwc2DeviceDisplay> {
   auto frontend_private_data = display.GetFrontendPrivateData();
   if (!frontend_private_data) {
@@ -88,324 +237,456 @@ static auto GetHwc2DeviceDisplay(HwcDisplay &display)
   return std::static_pointer_cast<Hwc2DeviceDisplay>(frontend_private_data);
 }
 
-class Hwc2DeviceLayer : public FrontendLayerBase {
- public:
-  auto HandleNextBuffer(buffer_handle_t buffer_handle, int32_t fence_fd)
-      -> std::pair<std::optional<HwcLayer::LayerProperties>,
-                   bool /* not a swapchain */> {
-    auto slot = GetSlotNumber(buffer_handle);
-
-    if (invalid_) {
-      return std::make_pair(std::nullopt, true);
-    }
-
-    bool buffer_provided = false;
-    bool not_a_swapchain = true;
-    int32_t slot_id = 0;
-
-    if (slot.has_value()) {
-      buffer_provided = swchain_slots_[slot.value()];
-      slot_id = slot.value();
-      not_a_swapchain = true;
-    }
-
-    HwcLayer::LayerProperties lp;
-    if (!buffer_provided) {
-      auto bo_info = BufferInfoGetter::GetInstance()->GetBoInfo(buffer_handle);
-      if (!bo_info) {
-        invalid_ = true;
-        return std::make_pair(std::nullopt, true);
-      }
-
-      lp.slot_buffer = {
-          .slot_id = slot_id,
-          .bi = bo_info,
-      };
-    }
-    lp.active_slot = {
-        .slot_id = slot_id,
-        .fence = MakeSharedFd(fence_fd),
-    };
-
-    return std::make_pair(lp, not_a_swapchain);
+// Normalize legacy v0 dataspace enum values into their standard/transfer/range
+// bitfield equivalents so mask-based decoding handles both legacy and v0 forms.
+int32_t NormalizeDataspace(int32_t dataspace) {
+  switch (dataspace) {
+    case HAL_DATASPACE_SRGB_LINEAR:
+      return HAL_DATASPACE_V0_SRGB_LINEAR;
+    case HAL_DATASPACE_SRGB:
+      return HAL_DATASPACE_V0_SRGB;
+    case HAL_DATASPACE_JFIF:
+      return HAL_DATASPACE_V0_JFIF;
+    case HAL_DATASPACE_BT601_625:
+      return HAL_DATASPACE_V0_BT601_625;
+    case HAL_DATASPACE_BT601_525:
+      return HAL_DATASPACE_V0_BT601_525;
+    case HAL_DATASPACE_BT709:
+      return HAL_DATASPACE_V0_BT709;
+    default:
+      return dataspace;
   }
+}
 
-  void SwChainClearCache() {
-    swchain_lookup_table_.clear();
-    swchain_slots_.clear();
-    swchain_reassembled_ = false;
-  }
-
- private:
-  auto GetSlotNumber(buffer_handle_t buffer_handle) -> std::optional<int32_t> {
-    auto unique_id = BufferInfoGetter::GetInstance()->GetUniqueId(
-        buffer_handle);
-    if (!unique_id) {
-      ALOGE("Failed to get unique id for buffer handle %p", buffer_handle);
+std::optional<HwcColorspace> Hwc2ToColorspace(int32_t dataspace) {
+  const int32_t normalized = NormalizeDataspace(dataspace);
+  switch (normalized & HAL_DATASPACE_STANDARD_MASK) {
+    case HAL_DATASPACE_STANDARD_BT709:
+      return HwcColorspace::kBt709;
+    case HAL_DATASPACE_STANDARD_BT601_625:
+    case HAL_DATASPACE_STANDARD_BT601_625_UNADJUSTED:
+    case HAL_DATASPACE_STANDARD_BT601_525:
+    case HAL_DATASPACE_STANDARD_BT601_525_UNADJUSTED:
+      return HwcColorspace::kBt601;
+    case HAL_DATASPACE_STANDARD_DCI_P3:
+      return HwcColorspace::kDciP3;
+    case HAL_DATASPACE_STANDARD_BT2020:
+    case HAL_DATASPACE_STANDARD_BT2020_CONSTANT_LUMINANCE:
+      return HwcColorspace::kBt2020;
+    case HAL_DATASPACE_UNKNOWN:
+      return HwcColorspace::kDefault;
+    default:
+      ALOGE("Unsupported dataspace standard: 0x%x",
+            normalized & HAL_DATASPACE_STANDARD_MASK);
       return std::nullopt;
-    }
+  }
+}
 
-    if (swchain_lookup_table_.count(*unique_id) == 0) {
-      SwChainReassemble(*unique_id);
+std::optional<BufferColorEncoding> Hwc2ToColorEncoding(int32_t dataspace) {
+  const int32_t normalized = NormalizeDataspace(dataspace);
+  switch (normalized & HAL_DATASPACE_STANDARD_MASK) {
+    case HAL_DATASPACE_STANDARD_BT709:
+      return BufferColorEncoding::kItuRec709;
+    case HAL_DATASPACE_STANDARD_BT601_625:
+    case HAL_DATASPACE_STANDARD_BT601_625_UNADJUSTED:
+    case HAL_DATASPACE_STANDARD_BT601_525:
+    case HAL_DATASPACE_STANDARD_BT601_525_UNADJUSTED:
+      return BufferColorEncoding::kItuRec601;
+    case HAL_DATASPACE_STANDARD_BT2020:
+    case HAL_DATASPACE_STANDARD_BT2020_CONSTANT_LUMINANCE:
+      return BufferColorEncoding::kItuRec2020;
+    case HAL_DATASPACE_STANDARD_DCI_P3:
+    case HAL_DATASPACE_UNKNOWN:
+      return BufferColorEncoding::kUndefined;
+    default:
+      ALOGE("Unsupported color encoding standard: 0x%x",
+            normalized & HAL_DATASPACE_STANDARD_MASK);
       return std::nullopt;
-    }
+  }
+}
 
-    if (!swchain_reassembled_) {
+std::optional<BufferSampleRange> Hwc2ToSampleRange(int32_t dataspace) {
+  const int32_t normalized = NormalizeDataspace(dataspace);
+  switch (normalized & HAL_DATASPACE_RANGE_MASK) {
+    case HAL_DATASPACE_RANGE_EXTENDED:
+      [[fallthrough]];
+    case HAL_DATASPACE_RANGE_FULL:
+      return BufferSampleRange::kFullRange;
+    case HAL_DATASPACE_RANGE_LIMITED:
+      return BufferSampleRange::kLimitedRange;
+    case HAL_DATASPACE_UNKNOWN:
+      return BufferSampleRange::kUndefined;
+    default:
+      ALOGE("Unsupported dataspace range: 0x%x",
+            normalized & HAL_DATASPACE_RANGE_MASK);
       return std::nullopt;
-    }
-
-    return swchain_lookup_table_[*unique_id];
   }
+}
 
-  void SwChainReassemble(BufferUniqueId unique_id) {
-    if (swchain_lookup_table_.count(unique_id) != 0) {
-      if (swchain_lookup_table_[unique_id] ==
-          int(swchain_lookup_table_.size()) - 1) {
-        /* Skip same buffer */
-        return;
-      }
-      if (swchain_lookup_table_[unique_id] == 0) {
-        swchain_reassembled_ = true;
-        return;
-      }
-      /* Tracking error */
-      SwChainClearCache();
-      return;
-    }
-
-    swchain_lookup_table_[unique_id] = int(swchain_lookup_table_.size());
+std::optional<TransferFunction> Hwc2ToTransferFunc(int32_t dataspace) {
+  const int32_t normalized = NormalizeDataspace(dataspace);
+  switch (normalized & HAL_DATASPACE_TRANSFER_MASK) {
+    case HAL_DATASPACE_TRANSFER_ST2084:
+      return TransferFunction::kPq;
+    case HAL_DATASPACE_TRANSFER_HLG:
+      return TransferFunction::kHlg;
+    case HAL_DATASPACE_TRANSFER_SRGB:
+      return TransferFunction::kSrgb;
+    case HAL_DATASPACE_TRANSFER_SMPTE_170M:
+      return TransferFunction::kSmpte170M;
+    case HAL_DATASPACE_TRANSFER_UNSPECIFIED:
+      return TransferFunction::kUnknown;
+    default:
+      ALOGE("Unsupported dataspace transfer function: 0x%x",
+            normalized & HAL_DATASPACE_TRANSFER_MASK);
+      return std::nullopt;
   }
+}
 
-  bool invalid_{}; /* Layer is invalid and should be skipped */
-  std::map<BufferUniqueId, int /*slot*/> swchain_lookup_table_;
-  std::map<int /*slot*/, bool /*buffer_provided*/> swchain_slots_;
-  bool swchain_reassembled_{};
-};
-
-static auto GetHwc2DeviceLayer(HwcLayer &layer)
-    -> std::shared_ptr<Hwc2DeviceLayer> {
-  auto frontend_private_data = layer.GetFrontendPrivateData();
-  if (!frontend_private_data) {
-    frontend_private_data = std::make_shared<Hwc2DeviceLayer>();
-    layer.SetFrontendPrivateData(frontend_private_data);
+int32_t ToHwc2PixelFormat(BufferFormat format) {
+  switch (format) {
+    case BufferFormat::kRgba8888:
+      return HAL_PIXEL_FORMAT_RGBA_8888;
+    case BufferFormat::kXrgb8888:
+      return HAL_PIXEL_FORMAT_RGBX_8888;
+    case BufferFormat::kRgbaFp16:
+      return HAL_PIXEL_FORMAT_RGBA_FP16;
+    case BufferFormat::kRgba1010102:
+      return HAL_PIXEL_FORMAT_RGBA_1010102;
+    case BufferFormat::kR8:
+    case BufferFormat::kUndefined:
+    default:
+      ALOGW("Unsupported buffer format: %u, using RGBA_8888 instead.",
+            static_cast<uint32_t>(format));
+      return HAL_PIXEL_FORMAT_RGBA_8888;
   }
-  return std::static_pointer_cast<Hwc2DeviceLayer>(frontend_private_data);
+}
+
+int32_t ToHwc2Dataspace(HwcColorspace colorspace) {
+  switch (colorspace) {
+    case HwcColorspace::kBt601:
+      return HAL_DATASPACE_V0_BT601_625;
+    case HwcColorspace::kDciP3:
+      return HAL_DATASPACE_DISPLAY_P3;
+    case HwcColorspace::kBt2020:
+      return HAL_DATASPACE_BT2020;
+    case HwcColorspace::kBt709:
+    case HwcColorspace::kDefault:
+      return HAL_DATASPACE_V0_SRGB;
+  }
+  ALOGW("Unsupported colorspace: %d, using SRGB instead.",
+        static_cast<int32_t>(colorspace));
+  return HAL_DATASPACE_V0_SRGB;
+}
+
+// Same mapping as SurfaceFlinger's colorModeToDataspace(), so the requested
+// client target dataspace matches the active color mode. NATIVE maps to
+// UNKNOWN, which SurfaceFlinger ignores.
+int32_t ToHwc2ClientTargetDataspace(ColorMode color_mode) {
+  switch (color_mode) {
+    case ColorMode::kSrgb:
+      return HAL_DATASPACE_V0_SRGB;
+    case ColorMode::kDisplayP3:
+      return HAL_DATASPACE_DISPLAY_P3;
+    case ColorMode::kDisplayBt2020:
+      return HAL_DATASPACE_DISPLAY_BT2020;
+    case ColorMode::kBt2100Hlg:
+      return HAL_DATASPACE_BT2020_HLG;
+    case ColorMode::kBt2100Pq:
+      return HAL_DATASPACE_BT2020_PQ;
+    default:
+      return HAL_DATASPACE_UNKNOWN;
+  }
+}
+
+int32_t ToHwc2Composition(CompositionType composition_type) {
+  switch (composition_type) {
+    case CompositionType::kInvalid:
+      return static_cast<int32_t>(HWC2::Composition::Invalid);
+    case CompositionType::kClient:
+    // Occluded layers are exposed as client composited to SurfaceFlinger, but
+    // dropped by drmhwc before committing.
+    case CompositionType::kDeviceOccluded:
+    case CompositionType::kDisplayDecoration:
+      return static_cast<int32_t>(HWC2::Composition::Client);
+    case CompositionType::kDevice:
+      return static_cast<int32_t>(HWC2::Composition::Device);
+    case CompositionType::kSolidColor:
+      return static_cast<int32_t>(HWC2::Composition::SolidColor);
+    case CompositionType::kCursor:
+      return static_cast<int32_t>(HWC2::Composition::Cursor);
+  }
+  return static_cast<int32_t>(HWC2::Composition::Invalid);
 }
 
 struct Drmhwc2Device : hwc2_device {
   DrmHwcTwo drmhwctwo;
 };
 
-static DrmHwcTwo *ToDrmHwcTwo(hwc2_device_t *dev) {
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast):
+DrmHwcTwo *ToDrmHwcTwo(hwc2_device_t *dev) {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
   return &static_cast<Drmhwc2Device *>(dev)->drmhwctwo;
 }
 
 template <typename PFN, typename T>
-static hwc2_function_pointer_t ToHook(T function) {
-  // NOLINTNEXTLINE(modernize-type-traits): ToHook is going to be removed
-  static_assert(std::is_same<PFN, T>::value, "Incompatible fn pointer");
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast):
+hwc2_function_pointer_t ToHook(T function) {
+  static_assert(std::is_same_v<PFN, T>, "Incompatible HWC2 fn pointer");
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
   return reinterpret_cast<hwc2_function_pointer_t>(function);
 }
 
-template <typename T, typename HookType, HookType func, typename... Args>
-static T DeviceHook(hwc2_device_t *dev, Args... args) {
-  ALOGV("Device hook: %s", GetFuncName(__PRETTY_FUNCTION__).c_str());
-  DrmHwcTwo *hwc = ToDrmHwcTwo(dev);
-  const std::unique_lock lock(hwc->GetResMan().GetMainLock());
-  return static_cast<T>(((*hwc).*func)(std::forward<Args>(args)...));
-}
-
-template <typename HookType, HookType func, typename... Args>
-static int32_t DisplayHook(hwc2_device_t *dev, hwc2_display_t display_handle,
-                           Args... args) {
-  ALOGV("Display #%" PRIu64 " hook: %s", display_handle,
-        GetFuncName(__PRETTY_FUNCTION__).c_str());
-  DrmHwcTwo *hwc = ToDrmHwcTwo(dev);
-  const std::unique_lock lock(hwc->GetResMan().GetMainLock());
-  auto *display = hwc->GetDisplay(static_cast<DisplayHandle>(display_handle));
-  if (display == nullptr)
-    return static_cast<int32_t>(HWC2::Error::BadDisplay);
-
-  return static_cast<int32_t>((display->*func)(std::forward<Args>(args)...));
-}
-
-static int HookDevClose(hw_device_t *dev) {
-  // NOLINTNEXTLINE (cppcoreguidelines-pro-type-reinterpret-cast): Safe
+int HookDevClose(hw_device_t *dev) {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
   auto *hwc2_dev = reinterpret_cast<hwc2_device_t *>(dev);
-  const std::unique_ptr<DrmHwcTwo> ctx(ToDrmHwcTwo(hwc2_dev));
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
+  const std::unique_ptr<Drmhwc2Device> ctx(
+      static_cast<Drmhwc2Device *>(hwc2_dev));
   return 0;
 }
 
-static void HookDevGetCapabilities(hwc2_device_t * /*dev*/, uint32_t *out_count,
-                                   int32_t * /*out_capabilities*/) {
-  *out_count = 0;
-}
-
-// NOLINTBEGIN(cppcoreguidelines-macro-usage)
-
-#define LOCK_COMPOSER(dev)       \
-  auto *ihwc = ToDrmHwcTwo(dev); \
-  const std::unique_lock lock(ihwc->GetResMan().GetMainLock());
-
-#define GET_DISPLAY(display_handle)                  \
-  auto *idisplay = ihwc->GetDisplay(display_handle); \
-  if (!idisplay)                                     \
-    return static_cast<int32_t>(HWC2::Error::BadDisplay);
-
-#define GET_LAYER(layer_id)                     \
-  auto *ilayer = idisplay->get_layer(layer_id); \
-  if (!ilayer)                                  \
-    return static_cast<int32_t>(HWC2::Error::BadLayer);
-
-// NOLINTEND(cppcoreguidelines-macro-usage)
-
-static BufferColorSpace Hwc2ToColorSpace(int32_t dataspace) {
-  switch (dataspace & HAL_DATASPACE_STANDARD_MASK) {
-    case HAL_DATASPACE_STANDARD_BT709:
-      return BufferColorSpace::kItuRec709;
-    case HAL_DATASPACE_STANDARD_BT601_625:
-    case HAL_DATASPACE_STANDARD_BT601_625_UNADJUSTED:
-    case HAL_DATASPACE_STANDARD_BT601_525:
-    case HAL_DATASPACE_STANDARD_BT601_525_UNADJUSTED:
-      return BufferColorSpace::kItuRec601;
-    case HAL_DATASPACE_STANDARD_BT2020:
-    case HAL_DATASPACE_STANDARD_BT2020_CONSTANT_LUMINANCE:
-      return BufferColorSpace::kItuRec2020;
-    default:
-      return BufferColorSpace::kUndefined;
+void HookDevGetCapabilities(hwc2_device_t * /*dev*/, uint32_t *out_count,
+                            int32_t *out_capabilities) {
+  if (out_count == nullptr) {
+    return;
   }
-}
 
-static BufferSampleRange Hwc2ToSampleRange(int32_t dataspace) {
-  switch (dataspace & HAL_DATASPACE_RANGE_MASK) {
-    case HAL_DATASPACE_RANGE_FULL:
-      return BufferSampleRange::kFullRange;
-    case HAL_DATASPACE_RANGE_LIMITED:
-      return BufferSampleRange::kLimitedRange;
-    default:
-      return BufferSampleRange::kUndefined;
+  std::vector<int32_t> caps;
+  // Do not advertise HWC2_CAPABILITY_PRESENT_FENCE_IS_NOT_RELIABLE: Android's
+  // composer@2.1-2.4 passthrough HwcHalImpl::initWithModule() hardcodes
+  // requireReliablePresentFence = true and aborts HAL startup if a native HWC2
+  // module reports it (it is only permitted for Hwc2On1Adapter).
+  // if (Properties::IsPresentFenceNotReliable()) {
+  //   caps.push_back(HWC2_CAPABILITY_PRESENT_FENCE_IS_NOT_RELIABLE);
+  // }
+
+  if (Properties::GetCtmHandling() == CtmHandling::kDrmOrIgnore) {
+    caps.push_back(HWC2_CAPABILITY_SKIP_CLIENT_COLOR_TRANSFORM);
   }
+
+  if (out_capabilities == nullptr) {
+    *out_count = static_cast<uint32_t>(caps.size());
+    return;
+  }
+
+  const uint32_t num_caps = std::min<uint32_t>(
+      *out_count, static_cast<uint32_t>(caps.size()));
+  for (uint32_t i = 0; i < num_caps; ++i) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    out_capabilities[i] = caps[i];
+  }
+  *out_count = num_caps;
 }
 
 /* Device functions */
-static int32_t Dump(hwc2_device_t *device, uint32_t *out_size,
-                    char *out_buffer) {
-  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+
+void Dump(hwc2_device_t *device, uint32_t *out_size, char *out_buffer) {
   if (out_size == nullptr) {
-    return static_cast<int32_t>(HWC2::Error::BadParameter);
+    return;
   }
 
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
   if (out_buffer != nullptr) {
-    const std::string &last_dump = hwc->GetLastStateDump();
-    auto copied_bytes = last_dump.copy(out_buffer, *out_size);
-    *out_size = copied_bytes;
-    return 0;
+    const std::string last_dump = hwc->GetLastStateDump();
+    const auto copied_bytes = last_dump.copy(out_buffer, *out_size);
+    *out_size = static_cast<uint32_t>(copied_bytes);
+    return;
   }
 
-  const std::string &new_dump = hwc->RefreshStateDump();
+  const std::string new_dump = hwc->RefreshStateDump();
   *out_size = static_cast<uint32_t>(new_dump.size());
-  return 0;
 }
 
-static int32_t CreateVirtualDisplay(hwc2_device_t *device, uint32_t width,
-                                    uint32_t height, int32_t * /*format*/,
-                                    hwc2_display_t *out_display_handle) {
+int32_t CreateVirtualDisplay(hwc2_device_t *device, uint32_t width,
+                             uint32_t height, int32_t * /*format*/,
+                             hwc2_display_t *out_display_handle) {
   ALOGV("CreateVirtualDisplay");
-  LOCK_COMPOSER(device);
-  auto display_handle = ihwc->CreateVirtualDisplay(width, height);
+  if (out_display_handle == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  std::optional<DisplayHandle> display_handle;
+  {
+    const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+    display_handle = hwc->CreateVirtualDisplay(width, height);
+  }
   if (!display_handle) {
-    return static_cast<int32_t>(HWC2::Error::Unsupported);
+    return ToHwc2Error(HWC2::Error::Unsupported);
   }
 
-  *out_display_handle = display_handle.value();
-  return 0;
+  *out_display_handle = static_cast<hwc2_display_t>(display_handle.value());
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t DestroyVirtualDisplay(hwc2_device_t *device,
-                                     hwc2_display_t display) {
+int32_t DestroyVirtualDisplay(hwc2_device_t *device, hwc2_display_t display) {
   ALOGV("DestroyVirtualDisplay");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-  if (!ihwc->DestroyVirtualDisplay(static_cast<DisplayHandle>(display))) {
-    return static_cast<int32_t>(HWC2::Error::BadParameter);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+
+  const auto display_handle = static_cast<DisplayHandle>(display);
+  if (!hwc->GetConstDisplay(display_handle)) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
   }
-  return 0;
+
+  if (!hwc->DestroyVirtualDisplay(display_handle)) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t GetMaxVirtualDisplayCount(hwc2_device_t *device) {
+uint32_t GetMaxVirtualDisplayCount(hwc2_device_t *device) {
   ALOGV("GetMaxVirtualDisplayCount");
-  LOCK_COMPOSER(device);
-  return static_cast<int32_t>(ihwc->GetMaxVirtualDisplayCount());
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  return hwc->GetMaxVirtualDisplayCount();
+}
+
+int32_t RegisterCallback(hwc2_device_t *device, int32_t descriptor,
+                         hwc2_callback_data_t data,
+                         hwc2_function_pointer_t function) {
+  ALOGV("RegisterCallback");
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  return ToHwc2Error(hwc->RegisterCallback(descriptor, data, function));
+}
+
+int32_t GetDataspaceSaturationMatrix(hwc2_device_t * /*device*/,
+                                     int32_t dataspace, float *out_matrix) {
+  ALOGV("GetDataspaceSaturationMatrix");
+  if (out_matrix == nullptr ||
+      (dataspace != HAL_DATASPACE_SRGB_LINEAR &&
+       dataspace != HAL_DATASPACE_V0_SRGB_LINEAR)) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  std::copy(kIdentityMatrix.begin(), kIdentityMatrix.end(), out_matrix);
+  return ToHwc2Error(HWC2::Error::None);
 }
 
 /* Display functions */
-static int32_t CreateLayer(hwc2_device_t *device, hwc2_display_t display,
-                           hwc2_layer_t *out_layer) {
+
+int32_t CreateLayer(hwc2_device_t *device, hwc2_display_t display,
+                    hwc2_layer_t *out_layer) {
   ALOGV("CreateLayer");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
-  auto hwc2display = GetHwc2DeviceDisplay(*idisplay);
-
-  if (!idisplay->CreateLayer(hwc2display->next_layer_id)) {
-    return static_cast<int32_t>(HWC2::Error::BadDisplay);
+  if (out_layer == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
   }
 
-  *out_layer = (hwc2_layer_t)hwc2display->next_layer_id;
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto &idisplay = display_result->Get();
+  auto hwc2display = GetHwc2DeviceDisplay(idisplay);
+
+  if (!idisplay.CreateLayer(hwc2display->next_layer_id)) {
+    return ToHwc2Error(HWC2::Error::NoResources);
+  }
+
+  *out_layer = static_cast<hwc2_layer_t>(hwc2display->next_layer_id);
   hwc2display->next_layer_id++;
-
-  return 0;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t DestroyLayer(hwc2_device_t *device, hwc2_display_t display,
-                            hwc2_layer_t layer) {
+int32_t DestroyLayer(hwc2_device_t *device, hwc2_display_t display,
+                     hwc2_layer_t layer) {
   ALOGV("DestroyLayer");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
-  if (!idisplay->DestroyLayer((ILayerId)layer)) {
-    return static_cast<int32_t>(HWC2::Error::BadLayer);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
   }
 
-  return 0;
+  if (!display_result->Get().DestroyLayer(static_cast<ILayerId>(layer))) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t GetActiveConfig(hwc2_device_t *device, hwc2_display_t display,
-                               hwc2_config_t *config) {
+int32_t GetActiveConfig(hwc2_device_t *device, hwc2_display_t display,
+                        hwc2_config_t *out_config) {
   ALOGV("GetActiveConfig");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
+  if (out_config == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
 
   // If a config has been queued, it is considered the "active" config.
-  const HwcDisplayConfig *hwc_config = idisplay->GetLastRequestedConfig();
-  if (hwc_config == nullptr)
-    return static_cast<int32_t>(HWC2::Error::BadConfig);
+  const HwcDisplayConfig *hwc_config = display_result->Get()
+                                           .GetLastRequestedConfig();
+  if (hwc_config == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadConfig);
+  }
 
-  *config = hwc_config->id;
-  return 0;
+  *out_config = static_cast<hwc2_config_t>(hwc_config->id);
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t GetDisplayRequests(hwc2_device_t * /*device*/,
-                                  hwc2_display_t /*display*/,
-                                  int32_t * /* out_display_requests */,
-                                  uint32_t *out_num_elements,
-                                  hwc2_layer_t * /*out_layers*/,
-                                  int32_t * /*out_layer_requests*/) {
+int32_t GetDisplayRequests(hwc2_device_t *device, hwc2_display_t display,
+                           int32_t *out_display_requests,
+                           uint32_t *out_num_elements, hwc2_layer_t *out_layers,
+                           int32_t *out_layer_requests) {
   ALOGV("GetDisplayRequests");
+  if (out_display_requests == nullptr || out_num_elements == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
 
-  *out_num_elements = 0;
-  return 0;
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto hwc2display = GetHwc2DeviceDisplay(display_result->Get());
+  if (!hwc2display->validated) {
+    return ToHwc2Error(HWC2::Error::NotValidated);
+  }
+
+  *out_display_requests = 0;
+
+  const auto &punch_out_layers = hwc2display->punch_out_layers;
+  if (out_layers == nullptr || out_layer_requests == nullptr) {
+    *out_num_elements = static_cast<uint32_t>(punch_out_layers.size());
+    return ToHwc2Error(HWC2::Error::None);
+  }
+
+  const uint32_t num_elements = std::min<uint32_t>(
+      *out_num_elements, static_cast<uint32_t>(punch_out_layers.size()));
+  for (uint32_t i = 0; i < num_elements; ++i) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    out_layers[i] = static_cast<hwc2_layer_t>(punch_out_layers[i]);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    out_layer_requests[i] = HWC2_LAYER_REQUEST_CLEAR_CLIENT_TARGET;
+  }
+  *out_num_elements = num_elements;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t GetDisplayType(hwc2_device_t *device, hwc2_display_t display,
-                              int32_t *out_type) {
+int32_t GetDisplayType(hwc2_device_t *device, hwc2_display_t display,
+                       int32_t *out_type) {
   ALOGV("GetDisplayType");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
+  if (out_type == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
 
-  switch (idisplay->GetDisplayType()) {
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  switch (display_result->Get().GetDisplayType()) {
     case HwcDisplay::DisplayType::kVirtual:
       *out_type = static_cast<int32_t>(HWC2::DisplayType::Virtual);
       break;
@@ -414,694 +695,1234 @@ static int32_t GetDisplayType(hwc2_device_t *device, hwc2_display_t display,
       *out_type = static_cast<int32_t>(HWC2::DisplayType::Physical);
       break;
   }
-  return 0;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t GetDozeSupport(hwc2_device_t * /*device*/,
-                              hwc2_display_t /*display*/,
-                              int32_t *out_support) {
+int32_t GetDozeSupport(hwc2_device_t *device, hwc2_display_t display,
+                       int32_t *out_support) {
   ALOGV("GetDozeSupport");
-  *out_support = 0;  // Doze support is not available
-  return 0;
-}
-
-static int32_t GetClientTargetSupport(hwc2_device_t * /*device*/,
-                                      hwc2_display_t /*display*/,
-                                      uint32_t /*width*/, uint32_t /*height*/,
-                                      int32_t /*format*/, int32_t dataspace) {
-  ALOGV("GetClientTargetSupport");
-
-  if (dataspace != HAL_DATASPACE_UNKNOWN)
-    return static_cast<int32_t>(HWC2::Error::Unsupported);
-
-  return 0;
-}
-
-static int32_t SetClientTarget(hwc2_device_t *device, hwc2_display_t display,
-                               buffer_handle_t target, int32_t acquire_fence,
-                               int32_t dataspace, hwc_region_t /*damage*/) {
-  ALOGV("SetClientTarget");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
-  auto &client_layer = idisplay->GetClientLayer();
-  auto h2l = GetHwc2DeviceLayer(client_layer);
-  if (!h2l) {
-    client_layer.SetFrontendPrivateData(std::make_shared<Hwc2DeviceLayer>());
+  if (out_support == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
   }
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  const auto &idisplay = display_result->Get();
+  const bool supports_doze = !idisplay.IsInHeadlessMode() &&
+                             idisplay.GetPipe().device->GetBackend()
+                                 .SupportsDoze();
+  *out_support = supports_doze ? 1 : 0;
+  return ToHwc2Error(HWC2::Error::None);
+}
+
+int32_t GetClientTargetSupport(hwc2_device_t *device, hwc2_display_t display,
+                               uint32_t width, uint32_t height, int32_t format,
+                               int32_t dataspace) {
+  ALOGV("GetClientTargetSupport");
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  const auto &idisplay = display_result->Get();
+  const HwcDisplayConfig *config = idisplay.GetLastRequestedConfig();
+  if (config != nullptr &&
+      (width != config->mode.GetRawMode().hdisplay ||
+       height != config->mode.GetRawMode().vdisplay)) {
+    return ToHwc2Error(HWC2::Error::Unsupported);
+  }
+
+  switch (format) {
+    case HAL_PIXEL_FORMAT_RGBA_8888:
+    case HAL_PIXEL_FORMAT_RGBX_8888:
+    case HAL_PIXEL_FORMAT_RGBA_1010102:
+    case HAL_PIXEL_FORMAT_RGBA_FP16:
+      break;
+    default:
+      return ToHwc2Error(HWC2::Error::Unsupported);
+  }
+
+  if (dataspace != HAL_DATASPACE_UNKNOWN &&
+      (!Hwc2ToColorspace(dataspace).has_value() ||
+       !Hwc2ToSampleRange(dataspace).has_value() ||
+       !Hwc2ToTransferFunc(dataspace).has_value())) {
+    return ToHwc2Error(HWC2::Error::Unsupported);
+  }
+
+  return ToHwc2Error(HWC2::Error::None);
+}
+
+int32_t SetClientTarget(hwc2_device_t *device, hwc2_display_t display,
+                        buffer_handle_t target, int32_t acquire_fence,
+                        int32_t dataspace, hwc_region_t damage) {
+  ALOGV("SetClientTarget");
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto &idisplay = display_result->Get();
+  auto &client_layer = idisplay.GetClientLayer();
+  auto cache = GetHwc2BufferCache(client_layer);
 
   if (target == nullptr) {
-    client_layer.ClearSlots();
-    h2l->SwChainClearCache();
-
-    return 0;
+    // Returning HWC2_ERROR_NONE transfers fence ownership to HWC2.
+    (void)MakeSharedFd(acquire_fence);
+    cache->Clear();
+    client_layer.InvalidateBuffer();
+    return ToHwc2Error(HWC2::Error::None);
   }
 
-  auto [lp, not_a_swapchain] = h2l->HandleNextBuffer(target, acquire_fence);
-  if (!lp) {
+  // Only wrap acquire_fence after buffer import succeeds; on error the caller
+  // retains ownership and closes acquire_fence.
+  auto buffer = cache->HandleNextBuffer(idisplay, target, SharedFd{});
+  if (!buffer) {
     ALOGE("Failed to process client target");
-    return static_cast<int32_t>(HWC2::Error::BadLayer);
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+  buffer->fence = MakeSharedFd(acquire_fence);
+
+  HwcLayer::LayerProperties properties = {
+      .buffer = std::move(buffer),
+      .color_encoding = Hwc2ToColorEncoding(dataspace),
+      .sample_range = Hwc2ToSampleRange(dataspace),
+      .colorspace = Hwc2ToColorspace(dataspace),
+      .transfer_func = Hwc2ToTransferFunc(dataspace),
+  };
+  if (damage.numRects > 0 && damage.rects != nullptr) {
+    properties.damage = DamageInfo{};
+    for (size_t i = 0; i < damage.numRects; ++i) {
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+      const auto rect = damage.rects[i];
+      properties.damage->dmg_rects.emplace_back(
+          IRect{.left = rect.left,
+                .top = rect.top,
+                .right = rect.right,
+                .bottom = rect.bottom});
+    }
   }
 
-  if (not_a_swapchain) {
-    client_layer.ClearSlots();
-  }
-
-  lp->color_space = Hwc2ToColorSpace(dataspace);
-  lp->sample_range = Hwc2ToSampleRange(dataspace);
-
-  idisplay->GetClientLayer().SetLayerProperties(lp.value());
-
-  return 0;
+  client_layer.SetLayerProperties(properties);
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t GetColorModes(hwc2_device_t *device, hwc2_display_t display,
-                             uint32_t *num_modes, int32_t *out_modes) {
+int32_t GetColorModes(hwc2_device_t *device, hwc2_display_t display,
+                      uint32_t *out_num_modes, int32_t *out_modes) {
   ALOGV("GetColorModes");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
+  if (out_num_modes == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
 
-  const std::vector<ColorMode> modes = idisplay->GetColorModes();
-  if (modes.empty())
-    return static_cast<int32_t>(HWC2::Error::BadConfig);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
 
-  for (uint32_t i = 0; i < modes.size(); ++i) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic):
+  const std::vector<ColorMode> modes = display_result->Get().GetColorModes();
+  if (out_modes == nullptr) {
+    *out_num_modes = static_cast<uint32_t>(modes.size());
+    return ToHwc2Error(HWC2::Error::None);
+  }
+
+  const uint32_t num_modes = std::min<uint32_t>(
+      *out_num_modes, static_cast<uint32_t>(modes.size()));
+  for (uint32_t i = 0; i < num_modes; ++i) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
     out_modes[i] = static_cast<int32_t>(modes[i]);
   }
-  *num_modes = modes.size();
-  return 0;
+  *out_num_modes = num_modes;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t GetDisplayAttribute(hwc2_device_t *device,
-                                   hwc2_display_t display, hwc2_config_t config,
-                                   int32_t attribute, int32_t *value) {
+int32_t GetDisplayAttribute(hwc2_device_t *device, hwc2_display_t display,
+                            hwc2_config_t config, int32_t attribute,
+                            int32_t *out_value) {
   ALOGV("GetDisplayAttribute");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
-  const auto *hwc_config = idisplay->GetConfig(static_cast<ConfigId>(config));
-
-  if (hwc_config == nullptr) {
-    ALOGE("Could not find mode #%d", config);
-    return static_cast<int32_t>(HWC2::Error::BadConfig);
+  if (out_value == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
   }
 
-  int mm_width = -1;
-  int mm_height = -1;
-  std::tie(mm_width, mm_height) = idisplay->GetDisplayBoundsMm();
-  std::optional<std::pair<float, float>> dpi_inches = {};
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  const auto &idisplay = display_result->Get();
+  const auto *hwc_config = idisplay.GetConfig(static_cast<ConfigId>(config));
+  if (hwc_config == nullptr) {
+    ALOGE("Could not find mode #%u", config);
+    return ToHwc2Error(HWC2::Error::BadConfig);
+  }
+
+  int32_t mm_width = -1;
+  int32_t mm_height = -1;
+  std::tie(mm_width, mm_height) = idisplay.GetDisplayBoundsMm();
+  std::optional<std::pair<float, float>> dpi_inches;
 
   if (mm_width > 0) {
-    static const float kMmPerInch = 25.4;
-    float dpi_x = float(hwc_config->mode.GetRawMode().hdisplay) * kMmPerInch /
-                  float(mm_width);
-    float dpi_y = mm_height <= 0
-                      ? dpi_x
-                      : float(hwc_config->mode.GetRawMode().vdisplay) *
-                            kMmPerInch / float(mm_height);
+    constexpr float kMmPerInch = 25.4F;
+    const float dpi_x = float(hwc_config->mode.GetRawMode().hdisplay) *
+                        kMmPerInch / float(mm_width);
+    const float dpi_y = mm_height <= 0
+                            ? dpi_x
+                            : float(hwc_config->mode.GetRawMode().vdisplay) *
+                                  kMmPerInch / float(mm_height);
     dpi_inches = std::make_pair(dpi_x, dpi_y);
   }
 
-  static const int kLegacyDpiUnit = 1000;
+  constexpr int kLegacyDpiUnit = 1000;
   switch (static_cast<HWC2::Attribute>(attribute)) {
     case HWC2::Attribute::Width:
-      *value = static_cast<int>(hwc_config->mode.GetRawMode().hdisplay);
+      *out_value = static_cast<int32_t>(hwc_config->mode.GetRawMode().hdisplay);
       break;
     case HWC2::Attribute::Height:
-      *value = static_cast<int>(hwc_config->mode.GetRawMode().vdisplay);
+      *out_value = static_cast<int32_t>(hwc_config->mode.GetRawMode().vdisplay);
       break;
     case HWC2::Attribute::VsyncPeriod:
-      // in nanoseconds
-      *value = hwc_config->mode.GetVSyncPeriodNs();
-      break;
-    case HWC2::Attribute::DpiY:
-      *value = dpi_inches
-                   ? static_cast<int>(dpi_inches->second * kLegacyDpiUnit)
-                   : -1;
+      *out_value = static_cast<int32_t>(hwc_config->mode.GetVSyncPeriodNs());
       break;
     case HWC2::Attribute::DpiX:
-      *value = dpi_inches ? static_cast<int>(dpi_inches->first * kLegacyDpiUnit)
-                          : -1;
+      if (!dpi_inches) {
+        // Leave *out_value != -1 so composer@2.4 HwcHalImpl preserves
+        // Error::UNSUPPORTED instead of rewriting it to BAD_PARAMETER.
+        *out_value = 0;
+        return ToHwc2Error(HWC2::Error::Unsupported);
+      }
+      *out_value = static_cast<int32_t>(dpi_inches->first * kLegacyDpiUnit);
+      break;
+    case HWC2::Attribute::DpiY:
+      if (!dpi_inches) {
+        *out_value = 0;
+        return ToHwc2Error(HWC2::Error::Unsupported);
+      }
+      *out_value = static_cast<int32_t>(dpi_inches->second * kLegacyDpiUnit);
       break;
     case HWC2::Attribute::ConfigGroup:
-      /* Dispite ConfigGroup is a part of HWC2.4 API, framework
-       * able to request it even if service @2.1 is used */
-      *value = int(hwc_config->group_id);
+      /* Despite ConfigGroup being part of HWC2.4, framework can request it even
+       * when composer@2.1 is used. */
+      *out_value = static_cast<int32_t>(hwc_config->group_id);
       break;
     default:
-      *value = -1;
-      return static_cast<int32_t>(HWC2::Error::BadConfig);
+      *out_value = -1;
+      return ToHwc2Error(HWC2::Error::BadParameter);
   }
-  return 0;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t GetDisplayConfigs(hwc2_device_t *device, hwc2_display_t display,
-                                 uint32_t *num_configs,
-                                 hwc2_config_t *configs) {
+int32_t GetDisplayConfigs(hwc2_device_t *device, hwc2_display_t display,
+                          uint32_t *out_num_configs,
+                          hwc2_config_t *out_configs) {
   ALOGV("GetDisplayConfigs");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
-  uint32_t idx = 0;
-  for (const auto &hwc_config : idisplay->GetDisplayConfigs()) {
-    if (hwc_config.disabled) {
-      continue;
-    }
-
-    if (configs != nullptr) {
-      if (idx >= *num_configs) {
-        break;
-      }
-      // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic):
-      configs[idx] = hwc_config.id;
-    }
-
-    idx++;
+  if (out_num_configs == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
   }
-  *num_configs = idx;
-  return 0;
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  const auto configs = display_result->Get().GetDisplayConfigs();
+  if (out_configs == nullptr) {
+    *out_num_configs = static_cast<uint32_t>(configs.size());
+    return ToHwc2Error(HWC2::Error::None);
+  }
+
+  const uint32_t num_configs = std::min<uint32_t>(
+      *out_num_configs, static_cast<uint32_t>(configs.size()));
+  for (uint32_t i = 0; i < num_configs; ++i) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    out_configs[i] = static_cast<hwc2_config_t>(configs[i].id);
+  }
+  *out_num_configs = num_configs;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t GetDisplayName(hwc2_device_t *device, hwc2_display_t display,
-                              uint32_t *size, char *name) {
+int32_t GetDisplayName(hwc2_device_t *device, hwc2_display_t display,
+                       uint32_t *out_size, char *out_name) {
   ALOGV("GetDisplayName");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
-  std::string name_str = idisplay->GetDisplayName();
-
-  auto length = name_str.length();
-  if (name == nullptr) {
-    *size = length;
-    return 0;
+  if (out_size == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
   }
 
-  *size = std::min<uint32_t>(static_cast<uint32_t>(length - 1), *size);
-  strncpy(name, name_str.c_str(), *size);
-  return 0;
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  const std::string name_str = display_result->Get().GetDisplayName();
+  if (out_name == nullptr) {
+    *out_size = static_cast<uint32_t>(name_str.size());
+    return ToHwc2Error(HWC2::Error::None);
+  }
+
+  const uint32_t copy_size = std::min<uint32_t>(
+      static_cast<uint32_t>(name_str.size()), *out_size);
+  if (copy_size > 0) {
+    memcpy(out_name, name_str.data(), copy_size);
+  }
+  *out_size = copy_size;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetColorMode(hwc2_device_t *device, hwc2_display_t display, int32_t mode) {
+int32_t SetColorModeWithRenderIntent(hwc2_device_t *device,
+                                     hwc2_display_t display, int32_t mode,
+                                     int32_t intent) {
+  ALOGV("SetColorModeWithRenderIntent");
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  if (mode < static_cast<int32_t>(ColorMode::kNative) ||
+      mode > static_cast<int32_t>(ColorMode::kDisplayBt2020)) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  switch (intent) {
+    case HAL_RENDER_INTENT_COLORIMETRIC:
+    case HAL_RENDER_INTENT_TONE_MAP_COLORIMETRIC:
+      break;
+    case HAL_RENDER_INTENT_ENHANCE:
+    case HAL_RENDER_INTENT_TONE_MAP_ENHANCE:
+      return ToHwc2Error(HWC2::Error::Unsupported);
+    default:
+      if (intent != static_cast<int32_t>(kVendorBoostedRenderIntent)) {
+        return ToHwc2Error(HWC2::Error::BadParameter);
+      }
+      break;
+  }
+
+  auto &idisplay = display_result->Get();
+  const auto requested_mode = static_cast<ColorMode>(mode);
+  const auto supported_modes = idisplay.GetColorModes();
+  if (std::find(supported_modes.begin(), supported_modes.end(),
+                requested_mode) == supported_modes.end()) {
+    return ToHwc2Error(HWC2::Error::Unsupported);
+  }
+
+  idisplay.SetColorMode(requested_mode, static_cast<ui::RenderIntent>(intent));
+  return ToHwc2Error(HWC2::Error::None);
+}
+
+int32_t SetColorMode(hwc2_device_t *device, hwc2_display_t display,
+                     int32_t mode) {
   ALOGV("SetColorMode");
-  if (mode < HAL_COLOR_MODE_NATIVE || mode > HAL_COLOR_MODE_DISPLAY_BT2020)
-    return static_cast<int32_t>(HWC2::Error::BadParameter);
-
-  // HDR color modes should be requested during modeset
-  if (mode == HAL_COLOR_MODE_DISPLAY_BT2020 ||
-      mode == HAL_COLOR_MODE_ADOBE_RGB ||
-      mode == HAL_COLOR_MODE_BT2020 ||
-      mode == HAL_COLOR_MODE_BT2100_PQ ||
-      mode == HAL_COLOR_MODE_BT2100_HLG) {
-    return static_cast<int32_t>(HWC2::Error::Unsupported);
-  }
-
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
-  // Values for color modes match across HWC versions, so static cast is safe:
-  // https://android.googlesource.com/platform/hardware/interfaces/+/refs/heads/main/graphics/composer/aidl/android/hardware/graphics/composer3/ColorMode.aidl
-  // https://cs.android.com/android/platform/superproject/main/+/main:system/core/libsystem/include/system/graphics-base-v1.0.h;drc=7d940ae4afa450696afa25e07982f3a95e17e9b2;l=118
-  // https://cs.android.com/android/platform/superproject/main/+/main:system/core/libsystem/include/system/graphics-base-v1.1.h;drc=7d940ae4afa450696afa25e07982f3a95e17e9b2;l=35
-  idisplay->SetColorMode(static_cast<ColorMode>(mode));
-  return 0;
+  return SetColorModeWithRenderIntent(device, display, mode,
+                                      HAL_RENDER_INTENT_COLORIMETRIC);
 }
 
-static int32_t SetColorTransform(hwc2_device_t *device, hwc2_display_t display,
-                                 const float *matrix, int32_t hint) {
+int32_t SetColorTransform(hwc2_device_t *device, hwc2_display_t display,
+                          const float *matrix, int32_t hint) {
   ALOGV("SetColorTransform");
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
   if (hint < HAL_COLOR_TRANSFORM_IDENTITY ||
       hint > HAL_COLOR_TRANSFORM_CORRECT_TRITANOPIA) {
-    return static_cast<int32_t>(HWC2::Error::BadParameter);
+    return ToHwc2Error(HWC2::Error::BadParameter);
   }
 
-  if (hint != HAL_COLOR_TRANSFORM_ARBITRARY_MATRIX &&
-      hint != HAL_COLOR_TRANSFORM_IDENTITY) {
-    return static_cast<int32_t>(HWC2::Error::Unsupported);
-  }
+  // Do not reject non-identity/non-arbitrary hints (e.g. GRAYSCALE,
+  // VALUE_INVERSE, CORRECT_*): per hwcomposer2.h, HWC2_ERROR_UNSUPPORTED is
+  // not a valid return code for setColorTransform, hint is only an optional
+  // optimization hint, and the client always supplies the 4x4 matrix.
+  // if (hint != HAL_COLOR_TRANSFORM_ARBITRARY_MATRIX &&
+  //     hint != HAL_COLOR_TRANSFORM_IDENTITY) {
+  //   return ToHwc2Error(HWC2::Error::Unsupported);
+  // }
 
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
+  auto &idisplay = display_result->Get();
+  if (hint == HAL_COLOR_TRANSFORM_IDENTITY) {
+    idisplay.SetColorTransformMatrix(kIdentityMatrix);
+    return ToHwc2Error(HWC2::Error::None);
+  }
 
   if (matrix == nullptr) {
-    if (hint == HAL_COLOR_TRANSFORM_IDENTITY) {
-      idisplay->SetColorTransformMatrix(kIdentityMatrix);
-      return 0;
-    }
-
-    return static_cast<int32_t>(HWC2::Error::BadParameter);
+    return ToHwc2Error(HWC2::Error::BadParameter);
   }
 
-  std::array<float, kColorMatrixSize> aidl_matrix = kIdentityMatrix;
-  memcpy(aidl_matrix.data(), matrix, aidl_matrix.size() * sizeof(float));
-  idisplay->SetColorTransformMatrix(aidl_matrix);
-
-  return 0;
+  HalColorTransformMatrix ctm = kIdentityMatrix;
+  memcpy(ctm.data(), matrix, ctm.size() * sizeof(float));
+  idisplay.SetColorTransformMatrix(ctm);
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetOutputBuffer(hwc2_device_t *device, hwc2_display_t display,
-                               buffer_handle_t buffer, int32_t release_fence) {
+int32_t SetOutputBuffer(hwc2_device_t *device, hwc2_display_t display,
+                        buffer_handle_t buffer, int32_t release_fence) {
   ALOGV("SetOutputBuffer");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
-  auto &writeback_layer = idisplay->GetWritebackLayer();
-  if (!writeback_layer) {
-    ALOGE("Writeback layer is not available");
-    return static_cast<int32_t>(HWC2::Error::BadLayer);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
   }
 
-  auto h2l = GetHwc2DeviceLayer(*writeback_layer);
-  if (!h2l) {
-    writeback_layer->SetFrontendPrivateData(
-        std::make_shared<Hwc2DeviceLayer>());
+  auto &idisplay = display_result->Get();
+  if (idisplay.GetDisplayType() != HwcDisplay::DisplayType::kVirtual) {
+    return ToHwc2Error(HWC2::Error::Unsupported);
   }
 
-  auto [lp, not_a_swapchain] = h2l->HandleNextBuffer(buffer, release_fence);
-  if (!lp) {
-    ALOGE("Failed to process output buffer");
-    return static_cast<int32_t>(HWC2::Error::BadLayer);
+  if (buffer == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
   }
 
-  if (not_a_swapchain) {
-    writeback_layer->ClearSlots();
+  auto hwc2display = GetHwc2DeviceDisplay(idisplay);
+  if (!hwc2display->output_buffer_cache) {
+    hwc2display->output_buffer_cache = std::make_shared<Hwc2BufferCache>();
   }
 
-  writeback_layer->SetLayerProperties(lp.value());
+  // Unlike setClientTarget/setLayerBuffer, the caller retains ownership of
+  // release_fence in setOutputBuffer and closes it when this call returns.
+  auto hwc_buffer = hwc2display->output_buffer_cache->HandleNextBuffer(
+      idisplay, buffer, MakeSharedFd(DupFd(release_fence)));
+  if (!hwc_buffer) {
+    ALOGE("Failed to process virtual display output buffer");
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
 
-  return 0;
+  if (!idisplay.SetWritebackBuffer(*hwc_buffer)) {
+    ALOGE("Failed to set virtual display writeback buffer");
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t AcceptDisplayChanges(hwc2_device_t *device,
-                                    hwc2_display_t display) {
+int32_t AcceptDisplayChanges(hwc2_device_t *device, hwc2_display_t display) {
   ALOGV("AcceptDisplayChanges");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
 
-  idisplay->AcceptValidatedComposition();
+  auto &idisplay = display_result->Get();
+  auto hwc2display = GetHwc2DeviceDisplay(idisplay);
+  if (!hwc2display->validated) {
+    return ToHwc2Error(HWC2::Error::NotValidated);
+  }
 
-  return 0;
+  idisplay.AcceptValidatedComposition();
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t GetHdrCapabilities(hwc2_device_t *device, hwc2_display_t display,
-                                  uint32_t *num_types, int32_t *types,
-                                  float *max_luminance,
-                                  float *max_average_luminance,
-                                  float *min_luminance) {
+int32_t GetHdrCapabilities(hwc2_device_t *device, hwc2_display_t display,
+                           uint32_t *out_num_types, int32_t *out_types,
+                           float *out_max_luminance,
+                           float *out_max_average_luminance,
+                           float *out_min_luminance) {
   ALOGV("GetHdrCapabilities");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
+  if (out_num_types == nullptr || out_max_luminance == nullptr ||
+      out_max_average_luminance == nullptr || out_min_luminance == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  *out_max_luminance = 0.0F;
+  *out_max_average_luminance = 0.0F;
+  *out_min_luminance = 0.0F;
 
   std::vector<ui::Hdr> temp_types;
-  idisplay->GetHdrCapabilities(&temp_types, max_luminance,
-                               max_average_luminance, min_luminance);
-  uint32_t i = 0;
-  for (auto &t : temp_types) {
+  display_result->Get().GetHdrCapabilities(&temp_types, out_max_luminance,
+                                           out_max_average_luminance,
+                                           out_min_luminance);
+
+  std::vector<int32_t> hwc2_types;
+  hwc2_types.reserve(temp_types.size());
+  for (auto t : temp_types) {
     switch (t) {
+      case ui::Hdr::DOLBY_VISION:
+        hwc2_types.push_back(HAL_HDR_DOLBY_VISION);
+        break;
       case ui::Hdr::HDR10:
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic):
-        types[i++] = HAL_HDR_HDR10;
+        hwc2_types.push_back(HAL_HDR_HDR10);
         break;
       case ui::Hdr::HLG:
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic):
-        types[i++] = HAL_HDR_HLG;
+        hwc2_types.push_back(HAL_HDR_HLG);
+        break;
+      case ui::Hdr::HDR10_PLUS:
+        hwc2_types.push_back(HAL_HDR_HDR10_PLUS);
         break;
       default:
-        // Ignore any other HDR types
         break;
     }
   }
 
-  *num_types = i;
+  if (out_types == nullptr) {
+    *out_num_types = static_cast<uint32_t>(hwc2_types.size());
+    return ToHwc2Error(HWC2::Error::None);
+  }
 
-  return 0;
+  const uint32_t num_types = std::min<uint32_t>(
+      *out_num_types, static_cast<uint32_t>(hwc2_types.size()));
+  for (uint32_t i = 0; i < num_types; ++i) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    out_types[i] = hwc2_types[i];
+  }
+  *out_num_types = num_types;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t GetReleaseFences(hwc2_device_t *device, hwc2_display_t display,
-                                uint32_t *out_num_elements,
-                                hwc2_layer_t *out_layers, int32_t *out_fences) {
+int32_t GetReleaseFences(hwc2_device_t *device, hwc2_display_t display,
+                         uint32_t *out_num_elements, hwc2_layer_t *out_layers,
+                         int32_t *out_fences) {
   ALOGV("GetReleaseFences");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
-  auto hwc2display = GetHwc2DeviceDisplay(*idisplay);
-
-  if (*out_num_elements < hwc2display->release_fences.size()) {
-    ALOGW("Overflow num_elements %d/%zu", *out_num_elements,
-          hwc2display->release_fences.size());
-    return static_cast<int32_t>(HWC2::Error::NoResources);
+  if (out_num_elements == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
   }
 
-  for (size_t i = 0; i < hwc2display->release_fences.size(); ++i) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic):
-    out_layers[i] = hwc2display->release_fences[i].first;
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic):
-    out_fences[i] = DupFd(hwc2display->release_fences[i].second);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
   }
 
-  *out_num_elements = hwc2display->release_fences.size();
-  hwc2display->release_fences.clear();
+  auto hwc2display = GetHwc2DeviceDisplay(display_result->Get());
+  const auto &release_fences = hwc2display->release_fences;
 
-  return static_cast<int32_t>(HWC2::Error::None);
+  if (out_layers == nullptr || out_fences == nullptr) {
+    *out_num_elements = static_cast<uint32_t>(release_fences.size());
+    return ToHwc2Error(HWC2::Error::None);
+  }
+
+  const uint32_t num_elements = std::min<uint32_t>(
+      *out_num_elements, static_cast<uint32_t>(release_fences.size()));
+  for (uint32_t i = 0; i < num_elements; ++i) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    out_layers[i] = static_cast<hwc2_layer_t>(release_fences[i].first);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    out_fences[i] = DupFd(release_fences[i].second);
+  }
+
+  *out_num_elements = num_elements;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetPowerMode(hwc2_device_t *device, hwc2_display_t display,
-                            int32_t mode) {
+int32_t SetPowerMode(hwc2_device_t *device, hwc2_display_t display,
+                     int32_t mode) {
   ALOGV("SetPowerMode");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const auto display_handle = static_cast<DisplayHandle>(display);
 
+  constexpr int32_t kPowerModeOnSuspend = 4;
+  HwcDisplay::PowerMode hwc_mode = HwcDisplay::PowerMode::kOn;
   switch (mode) {
-    // Supported modes.
-    case static_cast<int32_t>(HWC2::PowerMode::Off):
-    case static_cast<int32_t>(HWC2::PowerMode::On):
+    case HWC2_POWER_MODE_OFF:
+      hwc_mode = HwcDisplay::PowerMode::kOff;
       break;
-    // Unsupported modes.
-    case static_cast<int32_t>(HWC2::PowerMode::Doze):
-    case static_cast<int32_t>(HWC2::PowerMode::DozeSuspend):
-      return static_cast<int32_t>(HWC2::Error::Unsupported);
-    // Bad parameter.
+    case HWC2_POWER_MODE_ON:
+      hwc_mode = HwcDisplay::PowerMode::kOn;
+      break;
+    case HWC2_POWER_MODE_DOZE:
+      hwc_mode = HwcDisplay::PowerMode::kDoze;
+      break;
+    case HWC2_POWER_MODE_DOZE_SUSPEND:
+      hwc_mode = HwcDisplay::PowerMode::kDozeSuspend;
+      break;
+    case kPowerModeOnSuspend:
+      hwc_mode = HwcDisplay::PowerMode::kSuspend;
+      break;
     default:
-      ALOGE("Incorrect power mode value (%d)\n", mode);
-      return static_cast<int32_t>(HWC2::Error::BadParameter);
+      ALOGE("Incorrect power mode value (%d)", mode);
+      return ToHwc2Error(HWC2::Error::BadParameter);
   }
 
-  if (!idisplay->SetDisplayEnabled(mode ==
-                                   static_cast<int32_t>(HWC2::PowerMode::On))) {
-    return static_cast<int32_t>(HWC2::Error::BadParameter);
+  bool commit_required = false;
+  if (hwc_mode == HwcDisplay::PowerMode::kOff) {
+    commit_required = true;
+  } else {
+    auto display_result = hwc->GetConstDisplay(display_handle);
+    if (!display_result) {
+      return ToHwc2Error(HWC2::Error::BadDisplay);
+    }
+    if (!display_result->Get().GetDisplayEnabled()) {
+      commit_required = true;
+    }
   }
-  return static_cast<int32_t>(HWC2::Error::None);
+
+  if (commit_required) {
+    hwc->WaitForCompletionAndStopEarlyBootAnimation();
+  }
+
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  auto display_result = hwc->GetMutableDisplay(display_handle);
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  return DisplayErrorToHwc2(display_result->Get().SetPowerMode(hwc_mode));
 }
 
-static int32_t SetVsyncEnabled(hwc2_device_t *device, hwc2_display_t display,
-                               int32_t enabled) {
+int32_t SetVsyncEnabled(hwc2_device_t *device, hwc2_display_t display,
+                        int32_t enabled) {
   ALOGV("SetVsyncEnabled");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-  idisplay->SetVsyncCallbacksEnabled(HWC2_VSYNC_ENABLE == enabled);
-  return static_cast<int32_t>(HWC2::Error::None);
+  if (enabled != HWC2_VSYNC_ENABLE && enabled != HWC2_VSYNC_DISABLE) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  display_result->Get().SetVsyncCallbacksEnabled(enabled == HWC2_VSYNC_ENABLE);
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t ValidateDisplay(hwc2_device_t *device, hwc2_display_t display,
-                               uint32_t *out_num_types,
-                               uint32_t *out_num_requests) {
+int32_t ValidateDisplay(hwc2_device_t *device, hwc2_display_t display,
+                        uint32_t *out_num_types, uint32_t *out_num_requests) {
+  ATRACE_CALL();
   ALOGV("ValidateDisplay");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
+  if (out_num_types == nullptr || out_num_requests == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
 
-  auto hwc2display = GetHwc2DeviceDisplay(*idisplay);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  hwc->WaitForCompletionAndStopEarlyBootAnimation();
 
-  hwc2display->changed_layers = idisplay->ValidateStagedComposition();
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  const auto display_handle = static_cast<DisplayHandle>(display);
+  auto display_result = hwc->GetMutableDisplay(display_handle);
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
 
-  *out_num_types = hwc2display->changed_layers.size();
-  *out_num_requests = 0;
+  auto &idisplay = display_result->Get();
+  auto hwc2display = GetHwc2DeviceDisplay(idisplay);
 
-  return 0;
+  auto validate_result = idisplay.ValidateStagedComposition();
+  hwc2display->changed_layers = std::move(validate_result.changed_layers);
+  hwc2display->punch_out_layers = std::move(validate_result.punch_out_layers);
+  hwc2display->validated = true;
+
+  hwc->ClearMustValidateDisplay(display_handle);
+
+  *out_num_types = static_cast<uint32_t>(hwc2display->changed_layers.size());
+  *out_num_requests = static_cast<uint32_t>(
+      hwc2display->punch_out_layers.size());
+
+  return ToHwc2Error(*out_num_types > 0 ? HWC2::Error::HasChanges
+                                        : HWC2::Error::None);
 }
 
-static int32_t GetChangedCompositionTypes(hwc2_device_t *device,
-                                          hwc2_display_t display,
-                                          uint32_t *out_num_elements,
-                                          hwc2_layer_t *out_layers,
-                                          int32_t *out_types) {
+int32_t GetChangedCompositionTypes(hwc2_device_t *device,
+                                   hwc2_display_t display,
+                                   uint32_t *out_num_elements,
+                                   hwc2_layer_t *out_layers,
+                                   int32_t *out_types) {
   ALOGV("GetChangedCompositionTypes");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
-  auto hwc2display = GetHwc2DeviceDisplay(*idisplay);
-
-  if (*out_num_elements < hwc2display->changed_layers.size()) {
-    ALOGW("Overflow num_elements %d/%zu", *out_num_elements,
-          hwc2display->changed_layers.size());
-    return static_cast<int32_t>(HWC2::Error::NoResources);
+  if (out_num_elements == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
   }
 
-  for (size_t i = 0; i < hwc2display->changed_layers.size(); ++i) {
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic):
-    out_layers[i] = hwc2display->changed_layers[i].first;
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic):
-    out_types[i] = static_cast<int32_t>(hwc2display->changed_layers[i].second);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
   }
 
-  *out_num_elements = hwc2display->changed_layers.size();
-  hwc2display->changed_layers.clear();
+  auto hwc2display = GetHwc2DeviceDisplay(display_result->Get());
+  if (!hwc2display->validated) {
+    return ToHwc2Error(HWC2::Error::NotValidated);
+  }
 
-  return static_cast<int32_t>(HWC2::Error::None);
+  const auto &changed_layers = hwc2display->changed_layers;
+  if (out_layers == nullptr || out_types == nullptr) {
+    *out_num_elements = static_cast<uint32_t>(changed_layers.size());
+    return ToHwc2Error(HWC2::Error::None);
+  }
+
+  const uint32_t num_elements = std::min<uint32_t>(
+      *out_num_elements, static_cast<uint32_t>(changed_layers.size()));
+  for (uint32_t i = 0; i < num_elements; ++i) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    out_layers[i] = static_cast<hwc2_layer_t>(changed_layers[i].first);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    out_types[i] = ToHwc2Composition(changed_layers[i].second);
+  }
+
+  *out_num_elements = num_elements;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t PresentDisplay(hwc2_device_t *device, hwc2_display_t display,
-                              int32_t *out_release_fence) {
+int32_t PresentDisplay(hwc2_device_t *device, hwc2_display_t display,
+                       int32_t *out_present_fence) {
+  ATRACE_CALL();
   ALOGV("PresentDisplay");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
+  if (out_present_fence == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
 
-  auto hwc2display = GetHwc2DeviceDisplay(*idisplay);
+  *out_present_fence = -1;
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  hwc->WaitForCompletionAndStopEarlyBootAnimation();
+
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  const auto display_handle = static_cast<DisplayHandle>(display);
+  auto display_result = hwc->GetMutableDisplay(display_handle);
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto &idisplay = display_result->Get();
+  auto hwc2display = GetHwc2DeviceDisplay(idisplay);
+
+  if (!hwc2display->validated || hwc->GetMustValidateDisplay(display_handle)) {
+    return ToHwc2Error(HWC2::Error::NotValidated);
+  }
 
   SharedFd out_fence;
-
   hwc2display->release_fences.clear();
 
-  if (!idisplay->PresentStagedComposition(std::nullopt, out_fence,
-                                          hwc2display->release_fences)) {
-    ALOGE("Failed to present display");
-    return static_cast<int32_t>(HWC2::Error::BadDisplay);
+  if (!idisplay.PresentStagedComposition(std::nullopt, out_fence,
+                                         hwc2display->release_fences)) {
+    ALOGE("Failed to present display %" PRId64, display_handle);
+    return ToHwc2Error(HWC2::Error::BadDisplay);
   }
 
-  *out_release_fence = DupFd(out_fence);
-
-  return 0;
+  *out_present_fence = DupFd(out_fence);
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetActiveConfig(hwc2_device_t *device, hwc2_display_t display,
-                               hwc2_config_t config) {
-  ALOGV("SetActiveConfig");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
-  QueuedConfigTiming out_timing{};
-  const auto config_id = static_cast<ConfigId>(config);
-  auto error = idisplay->QueueConfig(config_id,
-                                     ResourceManager::GetTimeMonotonicNs(),
-                                     &out_timing);
-
-  if (error == HwcDisplay::kSeamlessNotAllowed) {
-    // Fallback to a full blocking modeset.
-    error = idisplay->SetConfig(config_id);
-  }
-
-  return ConfigErrorToHWC2(error);
-}
-
-static int32_t GetDisplayBrightnessSupport(hwc2_device_t * /*device*/,
-                                           hwc2_display_t /*display*/,
-                                           bool *out_support) {
-  ALOGV("GetDisplayBrightnessSupport");
-  *out_support = false;  // Brightness support is not available
-  return static_cast<int32_t>(HWC2::Error::None);
-}
-
-static int32_t SetDisplayBrightness(hwc2_device_t * /*device*/,
-                                    hwc2_display_t /*display*/,
-                                    float /*brightness*/) {
-  ALOGV("SetDisplayBrightness");
-  return static_cast<int32_t>(HWC2::Error::Unsupported);
-}
-
-static int32_t GetRenderIntents(hwc2_device_t * /*device*/,
-                                hwc2_display_t /*display*/, int32_t mode,
-                                uint32_t *num_intents, int32_t *intents) {
-  ALOGV("GetRenderIntents");
-
-  if (mode < HAL_COLOR_MODE_NATIVE || mode > HAL_COLOR_MODE_DISPLAY_BT2020)
-    return static_cast<int32_t>(HWC2::Error::BadParameter);
-
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic):
-  intents[0] = static_cast<int32_t>(HAL_RENDER_INTENT_COLORIMETRIC);
-  *num_intents = 1;
-
-  return 0;
-}
-
-static int32_t SetColorModeWithRenderIntent(hwc2_device_t *device,
-                                            hwc2_display_t display,
-                                            int32_t mode, int32_t intent) {
-  ALOGV("SetColorModeWithRenderIntent");
-  if (mode < HAL_RENDER_INTENT_COLORIMETRIC ||
-      mode > HAL_RENDER_INTENT_TONE_MAP_ENHANCE) {
-    return static_cast<int32_t>(HWC2::Error::BadParameter);
-  }
-
-  if (intent != HAL_RENDER_INTENT_COLORIMETRIC)
-    return static_cast<int32_t>(HWC2::Error::Unsupported);
-
-  return SetColorMode(device, display, mode);
-}
-
-static int32_t GetDisplayIdentificationData(hwc2_device_t *device,
-                                            hwc2_display_t display,
-                                            uint8_t *out_port,
-                                            uint32_t *out_data_size,
-                                            uint8_t *out_data) {
-  ALOGV("GetDisplayIdentificationData");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
-  auto edid = idisplay->GetRawEdid();
-  if (edid.empty()) {
-    return static_cast<int32_t>(HWC2::Error::Unsupported);
-  }
-
-  *out_port = idisplay->GetPort();
-
-  if (out_data != nullptr) {
-    *out_data_size = std::min(*out_data_size,
-                              static_cast<uint32_t>(edid.size()));
-    memcpy(out_data, edid.data(), *out_data_size);
-  } else {
-    *out_data_size = edid.size();
-  }
-
-  return static_cast<int32_t>(HWC2::Error::None);
-}
-
-static int32_t GetDisplayCapabilities(hwc2_device_t *device,
-                                      hwc2_display_t display,
-                                      uint32_t *out_num_capabilities,
-                                      uint32_t *out_capabilities) {
-  ALOGV("GetDisplayCapabilities");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
-  if (out_num_capabilities == nullptr) {
-    return static_cast<int32_t>(HWC2::Error::BadParameter);
-  }
-
-  if (ihwc->GetResMan().GetCtmHandling() == CtmHandling::kDrmOrIgnore) {
-    if (out_capabilities != nullptr && *out_num_capabilities > 0) {
-      // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic):
-      out_capabilities[0] = HWC2_DISPLAY_CAPABILITY_SKIP_CLIENT_COLOR_TRANSFORM;
-    }
-    *out_num_capabilities = 1;
-  }
-
-  return static_cast<int32_t>(HWC2::Error::None);
-}
-
-static int32_t GetDisplayConnectionType(hwc2_device_t *device,
-                                        hwc2_display_t display,
-                                        int32_t *out_connection_type) {
-  ALOGV("GetDisplayConnectionType");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
-  switch (idisplay->GetDisplayType()) {
-    case HwcDisplay::DisplayType::kVirtual:
-      return static_cast<int32_t>(HWC2::Error::BadDisplay);
-    case HwcDisplay::DisplayType::kInternal:
-      *out_connection_type = static_cast<int32_t>(
-          HWC2::DisplayConnectionType::Internal);
-      break;
-    case HwcDisplay::DisplayType::kExternal:
-      *out_connection_type = static_cast<int32_t>(
-          HWC2::DisplayConnectionType::External);
-      break;
-  }
-  return 0;
-}
-
-static int32_t GetDisplayVsyncPeriod(hwc2_device_t *device,
-                                     hwc2_display_t display,
-                                     hwc2_vsync_period_t *out_vsync_period) {
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
-  const HwcDisplayConfig *config = idisplay->GetCurrentConfig();
-  if (config == nullptr) {
-    return static_cast<int32_t>(HWC2::Error::BadConfig);
-  }
-
-  *out_vsync_period = config->mode.GetVSyncPeriodNs();
-  return static_cast<int32_t>(HWC2::Error::None);
-}
-
-static int32_t SetActiveConfigWithConstraints(
+int32_t SetActiveConfigWithConstraints(
     hwc2_device_t *device, hwc2_display_t display, hwc2_config_t config,
     hwc_vsync_period_change_constraints_t *vsync_period_change_constraints,
     hwc_vsync_period_change_timeline_t *out_timeline) {
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-
+  ALOGV("SetActiveConfigWithConstraints");
   if (vsync_period_change_constraints == nullptr || out_timeline == nullptr) {
-    return static_cast<int32_t>(HWC2::Error::BadParameter);
+    return ToHwc2Error(HWC2::Error::BadParameter);
   }
 
-  if (vsync_period_change_constraints->seamlessRequired != 0) {
-    return static_cast<int32_t>(HWC2::Error::SeamlessNotAllowed);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  hwc->WaitForCompletionAndStopEarlyBootAnimation();
+
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
   }
 
+  auto &idisplay = display_result->Get();
   const auto config_id = static_cast<ConfigId>(config);
-  QueuedConfigTiming out_timing{};
-  auto error = idisplay->QueueConfig(config_id,
-                                     vsync_period_change_constraints
-                                         ->desiredTimeNanos,
-                                     &out_timing);
+  const HwcDisplayConfig *current_config = idisplay.GetCurrentConfig();
+  const HwcDisplayConfig *next_config = idisplay.GetConfig(config_id);
+  if (next_config == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadConfig);
+  }
 
-  if (error == HwcDisplay::kNone) {
+  const bool seamless_required =
+      vsync_period_change_constraints->seamlessRequired != 0;
+  if (seamless_required && !idisplay.IsSeamlessConfigAllowed(*next_config)) {
+    return ToHwc2Error(HWC2::Error::SeamlessNotAllowed);
+  }
+
+  /* Client framebuffer management:
+   * https://source.android.com/docs/core/graphics/framebuffer-mgmt
+   */
+  const bool same_resolution = current_config != nullptr &&
+                               current_config->mode.SameSize(next_config->mode);
+  if (!same_resolution) {
+    auto &client_layer = idisplay.GetClientLayer();
+    GetHwc2BufferCache(client_layer)->Clear();
+  }
+
+  // Always try to queue a seamless commit first to reduce jank and flicker,
+  // falling back to a blocking full modeset when allowed.
+  QueuedConfigTiming out_timing{};
+  auto error = idisplay.QueueConfig(
+      config_id, vsync_period_change_constraints->desiredTimeNanos,
+      &out_timing);
+
+  if (error == HwcDisplay::ConfigError::kNone) {
     out_timeline->newVsyncAppliedTimeNanos = out_timing.new_vsync_time_ns;
     out_timeline->refreshTimeNanos = out_timing.refresh_time_ns;
     out_timeline->refreshRequired = 1U;
-  } else if (error == HwcDisplay::kSeamlessNotAllowed) {
-    error = idisplay->SetConfig(config_id);
-    out_timeline
-        ->newVsyncAppliedTimeNanos = ResourceManager::GetTimeMonotonicNs();
+  } else if (error == HwcDisplay::ConfigError::kSeamlessNotAllowed &&
+             !seamless_required) {
+    error = idisplay.SetConfig(config_id);
+    out_timeline->newVsyncAppliedTimeNanos =
+        ResourceManager::GetTimeMonotonicNs();
+    out_timeline->refreshTimeNanos = 0;
     out_timeline->refreshRequired = 0U;
   }
 
-  return ConfigErrorToHWC2(error);
+  return ConfigErrorToHwc2(error);
 }
 
-static int32_t SetAutoLowLatencyMode(hwc2_device_t * /*device*/,
-                                     hwc2_display_t /*display*/, bool /*on*/) {
+int32_t SetActiveConfig(hwc2_device_t *device, hwc2_display_t display,
+                        hwc2_config_t config) {
+  ALOGV("SetActiveConfig");
+  hwc_vsync_period_change_constraints_t constraints = {
+      .desiredTimeNanos = ResourceManager::GetTimeMonotonicNs(),
+      .seamlessRequired = 0U,
+  };
+  hwc_vsync_period_change_timeline_t timeline{};
+  return SetActiveConfigWithConstraints(device, display, config, &constraints,
+                                        &timeline);
+}
+
+int32_t GetReadbackBufferAttributes(hwc2_device_t *device,
+                                    hwc2_display_t display, int32_t *out_format,
+                                    int32_t *out_dataspace) {
+  ALOGV("GetReadbackBufferAttributes");
+  if (out_format == nullptr || out_dataspace == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  const auto readback_attrs = display_result->Get()
+                                  .GetWritebackBufferAttributes();
+  if (!readback_attrs) {
+    return ToHwc2Error(HWC2::Error::Unsupported);
+  }
+
+  *out_format = ToHwc2PixelFormat(readback_attrs->format);
+  *out_dataspace = ToHwc2Dataspace(readback_attrs->colorspace);
+  return ToHwc2Error(HWC2::Error::None);
+}
+
+int32_t SetReadbackBuffer(hwc2_device_t *device, hwc2_display_t display,
+                          buffer_handle_t buffer, int32_t release_fence) {
+  ALOGV("SetReadbackBuffer");
+  // Composer@2.2 HwcHalImpl transfers release_fence ownership unconditionally
+  // via unique_fd::release().
+  SharedFd fence = MakeSharedFd(release_fence);
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto &idisplay = display_result->Get();
+  if (idisplay.GetDisplayType() == HwcDisplay::DisplayType::kVirtual) {
+    return ToHwc2Error(HWC2::Error::Unsupported);
+  }
+
+  if (buffer == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  auto *bi_getter = BufferInfoGetter::GetInstance();
+  if (bi_getter == nullptr) {
+    return ToHwc2Error(HWC2::Error::NoResources);
+  }
+
+  auto bi = bi_getter->GetBoInfo(buffer);
+  if (!bi.has_value()) {
+    ALOGE("Failed to get BufferInfo for readback buffer");
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  HwcLayer::Buffer wb_buffer{
+      .bi = *bi,
+      .fb = ImportFb(idisplay, *bi),
+      .fence = std::move(fence),
+  };
+  if (!idisplay.SetWritebackBuffer(wb_buffer)) {
+    ALOGE("Failed to set readback writeback buffer");
+    return ToHwc2Error(HWC2::Error::Unsupported);
+  }
+
+  return ToHwc2Error(HWC2::Error::None);
+}
+
+int32_t GetReadbackBufferFence(hwc2_device_t *device, hwc2_display_t display,
+                               int32_t *out_fence) {
+  ALOGV("GetReadbackBufferFence");
+  if (out_fence == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  *out_fence = -1;
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  SharedFd fence = display_result->Get().TakeWritebackBufferFence();
+  if (!fence) {
+    ALOGE("Failed to get readback buffer fence");
+    return ToHwc2Error(HWC2::Error::Unsupported);
+  }
+
+  *out_fence = DupFd(fence);
+  return ToHwc2Error(HWC2::Error::None);
+}
+
+int32_t GetDisplayBrightnessSupport(hwc2_device_t *device,
+                                    hwc2_display_t display, bool *out_support) {
+  ALOGV("GetDisplayBrightnessSupport");
+  if (out_support == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  *out_support = display_result->Get().HasBacklight();
+  return ToHwc2Error(HWC2::Error::None);
+}
+
+int32_t SetDisplayBrightness(hwc2_device_t *device, hwc2_display_t display,
+                             float brightness) {
+  ALOGV("SetDisplayBrightness");
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto &idisplay = display_result->Get();
+  if (!idisplay.HasBacklight()) {
+    return ToHwc2Error(HWC2::Error::Unsupported);
+  }
+
+  if (std::isnan(brightness) || brightness > 1.0F ||
+      (brightness < 0.0F && brightness != -1.0F)) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  if (!idisplay.SetBrightness(brightness)) {
+    return ToHwc2Error(HWC2::Error::NoResources);
+  }
+  return ToHwc2Error(HWC2::Error::None);
+}
+
+int32_t GetRenderIntents(hwc2_device_t *device, hwc2_display_t display,
+                         int32_t mode, uint32_t *out_num_intents,
+                         int32_t *out_intents) {
+  ALOGV("GetRenderIntents");
+  if (out_num_intents == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  if (mode < static_cast<int32_t>(ColorMode::kNative) ||
+      mode > static_cast<int32_t>(ColorMode::kDisplayBt2020)) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  const auto intents = display_result->Get().GetRenderIntents(
+      static_cast<ColorMode>(mode));
+  if (out_intents == nullptr) {
+    *out_num_intents = static_cast<uint32_t>(intents.size());
+    return ToHwc2Error(HWC2::Error::None);
+  }
+
+  const uint32_t num_intents = std::min<uint32_t>(
+      *out_num_intents, static_cast<uint32_t>(intents.size()));
+  for (uint32_t i = 0; i < num_intents; ++i) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    out_intents[i] = static_cast<int32_t>(intents[i]);
+  }
+  *out_num_intents = num_intents;
+  return ToHwc2Error(HWC2::Error::None);
+}
+
+int32_t GetDisplayIdentificationData(hwc2_device_t *device,
+                                     hwc2_display_t display, uint8_t *out_port,
+                                     uint32_t *out_data_size,
+                                     uint8_t *out_data) {
+  ALOGV("GetDisplayIdentificationData");
+  if (out_port == nullptr || out_data_size == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  const auto &idisplay = display_result->Get();
+  const auto edid = idisplay.GetRawEdid();
+  if (edid.empty()) {
+    return ToHwc2Error(HWC2::Error::Unsupported);
+  }
+
+  *out_port = idisplay.GetPort();
+
+  if (out_data == nullptr) {
+    *out_data_size = static_cast<uint32_t>(edid.size());
+    return ToHwc2Error(HWC2::Error::None);
+  }
+
+  const uint32_t copy_size = std::min<uint32_t>(
+      *out_data_size, static_cast<uint32_t>(edid.size()));
+  if (copy_size > 0) {
+    memcpy(out_data, edid.data(), copy_size);
+  }
+  *out_data_size = copy_size;
+  return ToHwc2Error(HWC2::Error::None);
+}
+
+int32_t GetDisplayCapabilities(hwc2_device_t *device, hwc2_display_t display,
+                               uint32_t *out_num_capabilities,
+                               uint32_t *out_capabilities) {
+  ALOGV("GetDisplayCapabilities");
+  if (out_num_capabilities == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  const auto &idisplay = display_result->Get();
+  std::vector<uint32_t> caps;
+  if (idisplay.SkipsClientColorTransform()) {
+    caps.push_back(HWC2_DISPLAY_CAPABILITY_SKIP_CLIENT_COLOR_TRANSFORM);
+  }
+  if (!idisplay.IsInHeadlessMode() &&
+      idisplay.GetPipe().device->GetBackend().SupportsDoze()) {
+    caps.push_back(HWC2_DISPLAY_CAPABILITY_DOZE);
+  }
+  if (idisplay.HasBacklight()) {
+    caps.push_back(HWC2_DISPLAY_CAPABILITY_BRIGHTNESS);
+  }
+
+  if (out_capabilities == nullptr) {
+    *out_num_capabilities = static_cast<uint32_t>(caps.size());
+    return ToHwc2Error(HWC2::Error::None);
+  }
+
+  const uint32_t num_caps = std::min<uint32_t>(
+      *out_num_capabilities, static_cast<uint32_t>(caps.size()));
+  for (uint32_t i = 0; i < num_caps; ++i) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    out_capabilities[i] = caps[i];
+  }
+  *out_num_capabilities = num_caps;
+  return ToHwc2Error(HWC2::Error::None);
+}
+
+int32_t GetDisplayConnectionType(hwc2_device_t *device, hwc2_display_t display,
+                                 uint32_t *out_connection_type) {
+  ALOGV("GetDisplayConnectionType");
+  if (out_connection_type == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  switch (display_result->Get().GetDisplayType()) {
+    case HwcDisplay::DisplayType::kVirtual:
+      return ToHwc2Error(HWC2::Error::BadDisplay);
+    case HwcDisplay::DisplayType::kInternal:
+      *out_connection_type = HWC2_DISPLAY_CONNECTION_TYPE_INTERNAL;
+      break;
+    case HwcDisplay::DisplayType::kExternal:
+      *out_connection_type = HWC2_DISPLAY_CONNECTION_TYPE_EXTERNAL;
+      break;
+  }
+  return ToHwc2Error(HWC2::Error::None);
+}
+
+int32_t GetDisplayVsyncPeriod(hwc2_device_t *device, hwc2_display_t display,
+                              hwc2_vsync_period_t *out_vsync_period) {
+  ALOGV("GetDisplayVsyncPeriod");
+  if (out_vsync_period == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  const auto &idisplay = display_result->Get();
+  // Return the vsync period currently committed to KMS. Fall back to the last
+  // requested config if the current config was invalidated during link-status
+  // recovery.
+  const HwcDisplayConfig *config = idisplay.GetCurrentConfig();
+  if (config == nullptr) {
+    config = idisplay.GetLastRequestedConfig();
+  }
+  if (config == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadConfig);
+  }
+
+  *out_vsync_period = static_cast<hwc2_vsync_period_t>(
+      config->mode.GetVSyncPeriodNs());
+  return ToHwc2Error(HWC2::Error::None);
+}
+
+int32_t SetAutoLowLatencyMode(hwc2_device_t *device, hwc2_display_t display,
+                              bool /*on*/) {
   ALOGV("SetAutoLowLatencyMode");
-  return static_cast<int32_t>(HWC2::Error::Unsupported);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  if (!hwc->GetConstDisplay(static_cast<DisplayHandle>(display))) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  return ToHwc2Error(HWC2::Error::Unsupported);
 }
 
-static int32_t GetSupportedContentTypes(
-    hwc2_device_t * /*device*/, hwc2_display_t /*display*/,
-    uint32_t *out_num_supported_content_types,
-    uint32_t * /*out_supported_content_types*/) {
+int32_t GetSupportedContentTypes(hwc2_device_t *device, hwc2_display_t display,
+                                 uint32_t *out_num_supported_content_types,
+                                 uint32_t * /*out_supported_content_types*/) {
   ALOGV("GetSupportedContentTypes");
+  if (out_num_supported_content_types == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  if (!hwc->GetConstDisplay(static_cast<DisplayHandle>(display))) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
   *out_num_supported_content_types = 0;
-  return static_cast<int32_t>(HWC2::Error::None);
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetContentType(hwc2_device_t *device, hwc2_display_t display,
-                              int32_t content_type) {
+int32_t SetContentType(hwc2_device_t *device, hwc2_display_t display,
+                       int32_t content_type) {
   ALOGV("SetContentType");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  if (!hwc->GetConstDisplay(static_cast<DisplayHandle>(display))) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
 
   if (content_type < HWC2_CONTENT_TYPE_NONE ||
       content_type > HWC2_CONTENT_TYPE_GAME) {
-    return static_cast<int32_t>(HWC2::Error::BadParameter);
+    return ToHwc2Error(HWC2::Error::BadParameter);
   }
 
-  idisplay->SetContentType(static_cast<ContentType>(content_type));
+  if (content_type == HWC2_CONTENT_TYPE_NONE) {
+    return ToHwc2Error(HWC2::Error::None);
+  }
 
-  return static_cast<int32_t>(HWC2::Error::None);
+  return ToHwc2Error(HWC2::Error::Unsupported);
+}
+
+int32_t GetClientTargetProperty(
+    hwc2_device_t *device, hwc2_display_t display,
+    hwc_client_target_property_t *out_client_target_property) {
+  ALOGV("GetClientTargetProperty");
+  if (out_client_target_property == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
+
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto &idisplay = display_result->Get();
+  auto hwc2display = GetHwc2DeviceDisplay(idisplay);
+  if (!hwc2display->validated) {
+    return ToHwc2Error(HWC2::Error::NotValidated);
+  }
+
+  out_client_target_property->pixelFormat = ToHwc2PixelFormat(
+      idisplay.GetClientTargetFormat());
+  out_client_target_property->dataspace = ToHwc2ClientTargetDataspace(
+      idisplay.GetColorMode());
+  return ToHwc2Error(HWC2::Error::None);
 }
 
 /* Layer functions */
 
-static int32_t SetLayerBlendMode(hwc2_device_t *device, hwc2_display_t display,
-                                 hwc2_layer_t layer,
-                                 int32_t /*hwc2_blend_mode_t*/ mode) {
+int32_t SetLayerBlendMode(hwc2_device_t *device, hwc2_display_t display,
+                          hwc2_layer_t layer, int32_t mode) {
   ALOGV("SetLayerBlendMode");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-  GET_LAYER(layer);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
 
-  BufferBlendMode blend_mode{};
+  auto *ilayer = display_result->Get().get_layer(static_cast<ILayerId>(layer));
+  if (ilayer == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
+
+  BufferBlendMode blend_mode = BufferBlendMode::kUndefined;
   switch (static_cast<HWC2::BlendMode>(mode)) {
     case HWC2::BlendMode::None:
       blend_mode = BufferBlendMode::kNone;
@@ -1114,81 +1935,180 @@ static int32_t SetLayerBlendMode(hwc2_device_t *device, hwc2_display_t display,
       break;
     default:
       ALOGE("Unknown blending mode b=%d", mode);
-      blend_mode = BufferBlendMode::kUndefined;
-      break;
+      return ToHwc2Error(HWC2::Error::BadParameter);
   }
 
   HwcLayer::LayerProperties layer_properties;
   layer_properties.blend_mode = blend_mode;
-
   ilayer->SetLayerProperties(layer_properties);
-
-  return 0;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetLayerBuffer(hwc2_device_t *device, hwc2_display_t display,
-                              hwc2_layer_t layer, buffer_handle_t buffer,
-                              int32_t acquire_fence) {
+int32_t SetLayerBuffer(hwc2_device_t *device, hwc2_display_t display,
+                       hwc2_layer_t layer, buffer_handle_t buffer,
+                       int32_t acquire_fence) {
   ALOGV("SetLayerBuffer");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-  GET_LAYER(layer);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  const std::scoped_lock lock(hwc->GetResMan().GetMainLock());
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
 
-  auto h2l = GetHwc2DeviceLayer(*ilayer);
+  auto &idisplay = display_result->Get();
+  auto *ilayer = idisplay.get_layer(static_cast<ILayerId>(layer));
+  if (ilayer == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
 
-  auto [lp, not_a_swapchain] = h2l->HandleNextBuffer(buffer, acquire_fence);
-  if (!lp) {
+  if (buffer == nullptr) {
+    (void)MakeSharedFd(acquire_fence);
+    GetHwc2BufferCache(*ilayer)->Clear();
+    ilayer->InvalidateBuffer();
+    return ToHwc2Error(HWC2::Error::None);
+  }
+
+  if (ilayer->GetSfType() == CompositionType::kSolidColor) {
+    (void)MakeSharedFd(acquire_fence);
+    return ToHwc2Error(HWC2::Error::None);
+  }
+
+  auto cache = GetHwc2BufferCache(*ilayer);
+  auto hwc_buffer = cache->HandleNextBuffer(idisplay, buffer, SharedFd{});
+  if (!hwc_buffer) {
     ALOGV("Failed to process layer buffer");
-    return static_cast<int32_t>(HWC2::Error::BadLayer);
+    return ToHwc2Error(HWC2::Error::BadParameter);
   }
-
-  if (not_a_swapchain) {
-    ilayer->ClearSlots();
-  }
-
-  ilayer->SetLayerProperties(lp.value());
-
-  return 0;
-}
-
-static int32_t SetLayerDataspace(hwc2_device_t *device, hwc2_display_t display,
-                                 hwc2_layer_t layer,
-                                 int32_t /*android_dataspace_t*/ dataspace) {
-  ALOGV("SetLayerDataspace");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-  GET_LAYER(layer);
+  hwc_buffer->fence = MakeSharedFd(acquire_fence);
 
   HwcLayer::LayerProperties layer_properties;
-  layer_properties.color_space = Hwc2ToColorSpace(dataspace);
-  layer_properties.sample_range = Hwc2ToSampleRange(dataspace);
+  layer_properties.buffer = std::move(hwc_buffer);
   ilayer->SetLayerProperties(layer_properties);
-  return 0;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetCursorPosition(hwc2_device_t * /*device*/,
-                                 hwc2_display_t /*display*/,
-                                 hwc2_layer_t /*layer*/, int32_t /*x*/,
-                                 int32_t /*y*/) {
+int32_t SetLayerDataspace(hwc2_device_t *device, hwc2_display_t display,
+                          hwc2_layer_t layer, int32_t dataspace) {
+  ALOGV("SetLayerDataspace");
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto *ilayer = display_result->Get().get_layer(static_cast<ILayerId>(layer));
+  if (ilayer == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
+
+  HwcLayer::LayerProperties layer_properties;
+  layer_properties.colorspace = Hwc2ToColorspace(dataspace);
+  layer_properties.color_encoding = Hwc2ToColorEncoding(dataspace);
+  layer_properties.sample_range = Hwc2ToSampleRange(dataspace);
+  layer_properties.transfer_func = Hwc2ToTransferFunc(dataspace);
+  ilayer->SetLayerProperties(layer_properties);
+  return ToHwc2Error(HWC2::Error::None);
+}
+
+int32_t SetCursorPosition(hwc2_device_t *device, hwc2_display_t display,
+                          hwc2_layer_t layer, int32_t x, int32_t y) {
   ALOGV("SetCursorPosition");
-  return 0;
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto *ilayer = display_result->Get().get_layer(static_cast<ILayerId>(layer));
+  if (ilayer == nullptr || ilayer->GetSfType() != CompositionType::kCursor) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
+
+  const auto &df = ilayer->GetLayerData().pi.display_frame;
+  if (df.i_rect.has_value()) {
+    const int32_t width = df.i_rect->right - df.i_rect->left;
+    const int32_t height = df.i_rect->bottom - df.i_rect->top;
+    HwcLayer::LayerProperties layer_properties;
+    layer_properties.display_frame = DstRectInfo{
+        .i_rect = IRect{.left = x,
+                        .top = y,
+                        .right = x + width,
+                        .bottom = y + height}};
+    ilayer->SetLayerProperties(layer_properties);
+  }
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetLayerColor(hwc2_device_t * /*device*/,
-                             hwc2_display_t /*display*/, hwc2_layer_t /*layer*/,
-                             hwc_color_t /*color*/) {
+int32_t SetLayerColor(hwc2_device_t *device, hwc2_display_t display,
+                      hwc2_layer_t layer, hwc_color_t color) {
   ALOGV("SetLayerColor");
-  return 0;
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto *ilayer = display_result->Get().get_layer(static_cast<ILayerId>(layer));
+  if (ilayer == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
+
+  constexpr float kMaxU8 = 255.0F;
+  HwcLayer::LayerProperties layer_properties;
+  layer_properties.solid_color = SolidColor{
+      .r = static_cast<float>(color.r) / kMaxU8,
+      .g = static_cast<float>(color.g) / kMaxU8,
+      .b = static_cast<float>(color.b) / kMaxU8,
+      .a = static_cast<float>(color.a) / kMaxU8,
+  };
+  ilayer->SetLayerProperties(layer_properties);
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetLayerCompositionType(hwc2_device_t *device,
-                                       hwc2_display_t display,
-                                       hwc2_layer_t layer,
-                                       int32_t /*hwc2_composition_t*/ type) {
+int32_t SetLayerFloatColor(hwc2_device_t *device, hwc2_display_t display,
+                           hwc2_layer_t layer, hwc_float_color_t color) {
+  ALOGV("SetLayerFloatColor");
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto *ilayer = display_result->Get().get_layer(static_cast<ILayerId>(layer));
+  if (ilayer == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
+
+  HwcLayer::LayerProperties layer_properties;
+  layer_properties.solid_color = SolidColor{
+      .r = color.r,
+      .g = color.g,
+      .b = color.b,
+      .a = color.a,
+  };
+  ilayer->SetLayerProperties(layer_properties);
+  return ToHwc2Error(HWC2::Error::None);
+}
+
+int32_t SetLayerCompositionType(hwc2_device_t *device, hwc2_display_t display,
+                                hwc2_layer_t layer, int32_t type) {
   ALOGV("SetLayerCompositionType");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-  GET_LAYER(layer);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto *ilayer = display_result->Get().get_layer(static_cast<ILayerId>(layer));
+  if (ilayer == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
 
   HwcLayer::LayerProperties layer_properties;
   switch (static_cast<HWC2::Composition>(type)) {
@@ -1204,79 +2124,124 @@ static int32_t SetLayerCompositionType(hwc2_device_t *device,
     case HWC2::Composition::Cursor:
       layer_properties.composition_type = CompositionType::kCursor;
       break;
+    case HWC2::Composition::Sideband:
+      return ToHwc2Error(HWC2::Error::Unsupported);
     default:
       ALOGE("Unsupported composition type t=%d", type);
-      break;
+      return ToHwc2Error(HWC2::Error::BadParameter);
   }
   ilayer->SetLayerProperties(layer_properties);
-
-  return 0;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetLayerDisplayFrame(hwc2_device_t *device,
-                                    hwc2_display_t display, hwc2_layer_t layer,
-                                    hwc_rect_t frame) {
+int32_t SetLayerDisplayFrame(hwc2_device_t *device, hwc2_display_t display,
+                             hwc2_layer_t layer, hwc_rect_t frame) {
   ALOGV("SetLayerDisplayFrame");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-  GET_LAYER(layer);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto *ilayer = display_result->Get().get_layer(static_cast<ILayerId>(layer));
+  if (ilayer == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
 
   HwcLayer::LayerProperties layer_properties;
-  layer_properties.display_frame = {.i_rect = IRect{.left = frame.left,
-                                                    .top = frame.top,
-                                                    .right = frame.right,
-                                                    .bottom = frame.bottom}};
+  layer_properties.display_frame = DstRectInfo{
+      .i_rect = IRect{.left = frame.left,
+                      .top = frame.top,
+                      .right = frame.right,
+                      .bottom = frame.bottom}};
   ilayer->SetLayerProperties(layer_properties);
-
-  return 0;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetLayerPlaneAlpha(hwc2_device_t *device, hwc2_display_t display,
-                                  hwc2_layer_t layer, float alpha) {
+int32_t SetLayerPlaneAlpha(hwc2_device_t *device, hwc2_display_t display,
+                           hwc2_layer_t layer, float alpha) {
   ALOGV("SetLayerPlaneAlpha");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-  GET_LAYER(layer);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto *ilayer = display_result->Get().get_layer(static_cast<ILayerId>(layer));
+  if (ilayer == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
 
   HwcLayer::LayerProperties layer_properties;
   layer_properties.alpha = alpha;
   ilayer->SetLayerProperties(layer_properties);
-
-  return 0;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetLayerSidebandStream(hwc2_device_t * /*device*/,
-                                      hwc2_display_t /*display*/,
-                                      hwc2_layer_t /*layer*/,
-                                      const native_handle_t * /*stream*/) {
+int32_t SetLayerSidebandStream(hwc2_device_t *device, hwc2_display_t display,
+                               hwc2_layer_t layer,
+                               const native_handle_t * /*stream*/) {
   ALOGV("SetLayerSidebandStream");
-  return static_cast<int32_t>(HWC2::Error::Unsupported);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  const auto &layers = display_result->Get().layers();
+  if (layers.find(static_cast<ILayerId>(layer)) == layers.end()) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
+
+  return ToHwc2Error(HWC2::Error::Unsupported);
 }
 
-static int32_t SetLayerSourceCrop(hwc2_device_t *device, hwc2_display_t display,
-                                  hwc2_layer_t layer, hwc_frect_t crop) {
+int32_t SetLayerSourceCrop(hwc2_device_t *device, hwc2_display_t display,
+                           hwc2_layer_t layer, hwc_frect_t crop) {
   ALOGV("SetLayerSourceCrop");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-  GET_LAYER(layer);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto *ilayer = display_result->Get().get_layer(static_cast<ILayerId>(layer));
+  if (ilayer == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
 
   HwcLayer::LayerProperties layer_properties;
-  layer_properties.source_crop = {.f_rect = FRect{.left = crop.left,
-                                                  .top = crop.top,
-                                                  .right = crop.right,
-                                                  .bottom = crop.bottom}};
+  layer_properties.source_crop = SrcRectInfo{
+      .f_rect = FRect{.left = crop.left,
+                      .top = crop.top,
+                      .right = crop.right,
+                      .bottom = crop.bottom}};
   ilayer->SetLayerProperties(layer_properties);
-
-  return 0;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetLayerSurfaceDamage(hwc2_device_t *device,
-                                     hwc2_display_t display, hwc2_layer_t layer,
-                                     hwc_region_t damage) {
+int32_t SetLayerSurfaceDamage(hwc2_device_t *device, hwc2_display_t display,
+                              hwc2_layer_t layer, hwc_region_t damage) {
   ALOGV("SetLayerSurfaceDamage");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-  GET_LAYER(layer);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto *ilayer = display_result->Get().get_layer(static_cast<ILayerId>(layer));
+  if (ilayer == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
+
+  if (damage.numRects > 0 && damage.rects == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
 
   HwcLayer::LayerProperties layer_properties{.damage = DamageInfo{}};
   for (size_t i = 0; i < damage.numRects; ++i) {
@@ -1289,182 +2254,239 @@ static int32_t SetLayerSurfaceDamage(hwc2_device_t *device,
               .bottom = rect.bottom});
   }
   ilayer->SetLayerProperties(layer_properties);
-
-  return 0;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetLayerTransform(hwc2_device_t *device, hwc2_display_t display,
-                                 hwc2_layer_t layer, int32_t transform) {
+int32_t SetLayerTransform(hwc2_device_t *device, hwc2_display_t display,
+                          hwc2_layer_t layer, int32_t transform) {
   ALOGV("SetLayerTransform");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-  GET_LAYER(layer);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto *ilayer = display_result->Get().get_layer(static_cast<ILayerId>(layer));
+  if (ilayer == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
+
+  constexpr int32_t kValidTransformMask = HAL_TRANSFORM_FLIP_H |
+                                          HAL_TRANSFORM_FLIP_V |
+                                          HAL_TRANSFORM_ROT_90;
+  if ((transform & ~kValidTransformMask) != 0) {
+    return ToHwc2Error(HWC2::Error::BadParameter);
+  }
 
   HwcLayer::LayerProperties layer_properties;
-  layer_properties.transform = {
+  layer_properties.transform = LayerTransform{
       .hflip = (transform & HAL_TRANSFORM_FLIP_H) != 0,
       .vflip = (transform & HAL_TRANSFORM_FLIP_V) != 0,
       .rotate90 = (transform & HAL_TRANSFORM_ROT_90) != 0,
   };
   ilayer->SetLayerProperties(layer_properties);
-
-  return 0;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetLayerVisibleRegion(hwc2_device_t * /*device*/,
-                                     hwc2_display_t /*display*/,
-                                     hwc2_layer_t /*layer*/,
-                                     hwc_region_t /*visible*/) {
+int32_t SetLayerVisibleRegion(hwc2_device_t *device, hwc2_display_t display,
+                              hwc2_layer_t layer, hwc_region_t /*visible*/) {
   ALOGV("SetLayerVisibleRegion");
-  return 0;
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetConstDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  const auto &layers = display_result->Get().layers();
+  if (layers.find(static_cast<ILayerId>(layer)) == layers.end()) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
+
+  return ToHwc2Error(HWC2::Error::None);
 }
 
-static int32_t SetLayerZOrder(hwc2_device_t *device, hwc2_display_t display,
-                              hwc2_layer_t layer, uint32_t z) {
+int32_t SetLayerZOrder(hwc2_device_t *device, hwc2_display_t display,
+                       hwc2_layer_t layer, uint32_t z) {
   ALOGV("SetLayerZOrder");
-  LOCK_COMPOSER(device);
-  GET_DISPLAY(display);
-  GET_LAYER(layer);
+  DrmHwcTwo *hwc = ToDrmHwcTwo(device);
+  auto display_result = hwc->GetMutableDisplay(
+      static_cast<DisplayHandle>(display));
+  if (!display_result) {
+    return ToHwc2Error(HWC2::Error::BadDisplay);
+  }
+
+  auto *ilayer = display_result->Get().get_layer(static_cast<ILayerId>(layer));
+  if (ilayer == nullptr) {
+    return ToHwc2Error(HWC2::Error::BadLayer);
+  }
 
   HwcLayer::LayerProperties layer_properties;
   layer_properties.z_order = z;
   ilayer->SetLayerProperties(layer_properties);
-
-  return 0;
+  return ToHwc2Error(HWC2::Error::None);
 }
 
 /* Entry point for the HWC2 API */
-// NOLINTBEGIN(cppcoreguidelines-pro-type-cstyle-cast)
 
-static hwc2_function_pointer_t HookDevGetFunction(struct hwc2_device * /*dev*/,
-                                                  int32_t descriptor) {
+hwc2_function_pointer_t HookDevGetFunction(struct hwc2_device * /*dev*/,
+                                           int32_t descriptor) {
   auto func = static_cast<HWC2::FunctionDescriptor>(descriptor);
   switch (func) {
     // Device functions
     case HWC2::FunctionDescriptor::CreateVirtualDisplay:
-      return (hwc2_function_pointer_t)CreateVirtualDisplay;
+      return ToHook<HWC2_PFN_CREATE_VIRTUAL_DISPLAY>(CreateVirtualDisplay);
     case HWC2::FunctionDescriptor::DestroyVirtualDisplay:
-      return (hwc2_function_pointer_t)DestroyVirtualDisplay;
+      return ToHook<HWC2_PFN_DESTROY_VIRTUAL_DISPLAY>(DestroyVirtualDisplay);
     case HWC2::FunctionDescriptor::Dump:
-      return (hwc2_function_pointer_t)Dump;
+      return ToHook<HWC2_PFN_DUMP>(Dump);
     case HWC2::FunctionDescriptor::GetMaxVirtualDisplayCount:
-      return (hwc2_function_pointer_t)GetMaxVirtualDisplayCount;
+      return ToHook<HWC2_PFN_GET_MAX_VIRTUAL_DISPLAY_COUNT>(
+          GetMaxVirtualDisplayCount);
     case HWC2::FunctionDescriptor::RegisterCallback:
-      return ToHook<HWC2_PFN_REGISTER_CALLBACK>(
-          DeviceHook<int32_t, decltype(&DrmHwcTwo::RegisterCallback),
-                     &DrmHwcTwo::RegisterCallback, int32_t,
-                     hwc2_callback_data_t, hwc2_function_pointer_t>);
+      return ToHook<HWC2_PFN_REGISTER_CALLBACK>(RegisterCallback);
+    case HWC2::FunctionDescriptor::GetDataspaceSaturationMatrix:
+      return ToHook<HWC2_PFN_GET_DATASPACE_SATURATION_MATRIX>(
+          GetDataspaceSaturationMatrix);
 
-    // Display functions
+    // Display functions (composer 2.1)
     case HWC2::FunctionDescriptor::AcceptDisplayChanges:
-      return (hwc2_function_pointer_t)AcceptDisplayChanges;
+      return ToHook<HWC2_PFN_ACCEPT_DISPLAY_CHANGES>(AcceptDisplayChanges);
     case HWC2::FunctionDescriptor::CreateLayer:
-      return (hwc2_function_pointer_t)CreateLayer;
+      return ToHook<HWC2_PFN_CREATE_LAYER>(CreateLayer);
     case HWC2::FunctionDescriptor::DestroyLayer:
-      return (hwc2_function_pointer_t)DestroyLayer;
+      return ToHook<HWC2_PFN_DESTROY_LAYER>(DestroyLayer);
     case HWC2::FunctionDescriptor::GetActiveConfig:
-      return (hwc2_function_pointer_t)GetActiveConfig;
+      return ToHook<HWC2_PFN_GET_ACTIVE_CONFIG>(GetActiveConfig);
     case HWC2::FunctionDescriptor::GetChangedCompositionTypes:
-      return (hwc2_function_pointer_t)GetChangedCompositionTypes;
+      return ToHook<HWC2_PFN_GET_CHANGED_COMPOSITION_TYPES>(
+          GetChangedCompositionTypes);
     case HWC2::FunctionDescriptor::GetClientTargetSupport:
-      return (hwc2_function_pointer_t)GetClientTargetSupport;
+      return ToHook<HWC2_PFN_GET_CLIENT_TARGET_SUPPORT>(GetClientTargetSupport);
     case HWC2::FunctionDescriptor::GetColorModes:
-      return (hwc2_function_pointer_t)GetColorModes;
+      return ToHook<HWC2_PFN_GET_COLOR_MODES>(GetColorModes);
     case HWC2::FunctionDescriptor::GetDisplayAttribute:
-      return (hwc2_function_pointer_t)GetDisplayAttribute;
+      return ToHook<HWC2_PFN_GET_DISPLAY_ATTRIBUTE>(GetDisplayAttribute);
     case HWC2::FunctionDescriptor::GetDisplayConfigs:
-      return (hwc2_function_pointer_t)GetDisplayConfigs;
+      return ToHook<HWC2_PFN_GET_DISPLAY_CONFIGS>(GetDisplayConfigs);
     case HWC2::FunctionDescriptor::GetDisplayName:
-      return (hwc2_function_pointer_t)GetDisplayName;
+      return ToHook<HWC2_PFN_GET_DISPLAY_NAME>(GetDisplayName);
     case HWC2::FunctionDescriptor::GetDisplayRequests:
-      return (hwc2_function_pointer_t)GetDisplayRequests;
+      return ToHook<HWC2_PFN_GET_DISPLAY_REQUESTS>(GetDisplayRequests);
     case HWC2::FunctionDescriptor::GetDisplayType:
-      return (hwc2_function_pointer_t)GetDisplayType;
+      return ToHook<HWC2_PFN_GET_DISPLAY_TYPE>(GetDisplayType);
     case HWC2::FunctionDescriptor::GetDozeSupport:
-      return (hwc2_function_pointer_t)GetDozeSupport;
+      return ToHook<HWC2_PFN_GET_DOZE_SUPPORT>(GetDozeSupport);
     case HWC2::FunctionDescriptor::GetHdrCapabilities:
-      return (hwc2_function_pointer_t)GetHdrCapabilities;
+      return ToHook<HWC2_PFN_GET_HDR_CAPABILITIES>(GetHdrCapabilities);
     case HWC2::FunctionDescriptor::GetReleaseFences:
-      return (hwc2_function_pointer_t)GetReleaseFences;
+      return ToHook<HWC2_PFN_GET_RELEASE_FENCES>(GetReleaseFences);
     case HWC2::FunctionDescriptor::PresentDisplay:
-      return (hwc2_function_pointer_t)PresentDisplay;
+      return ToHook<HWC2_PFN_PRESENT_DISPLAY>(PresentDisplay);
     case HWC2::FunctionDescriptor::SetActiveConfig:
-      return (hwc2_function_pointer_t)SetActiveConfig;
+      return ToHook<HWC2_PFN_SET_ACTIVE_CONFIG>(SetActiveConfig);
     case HWC2::FunctionDescriptor::SetClientTarget:
-      return (hwc2_function_pointer_t)SetClientTarget;
+      return ToHook<HWC2_PFN_SET_CLIENT_TARGET>(SetClientTarget);
     case HWC2::FunctionDescriptor::SetColorMode:
-      return (hwc2_function_pointer_t)SetColorMode;
+      return ToHook<HWC2_PFN_SET_COLOR_MODE>(SetColorMode);
     case HWC2::FunctionDescriptor::SetColorTransform:
-      return (hwc2_function_pointer_t)SetColorTransform;
+      return ToHook<HWC2_PFN_SET_COLOR_TRANSFORM>(SetColorTransform);
     case HWC2::FunctionDescriptor::SetOutputBuffer:
-      return (hwc2_function_pointer_t)SetOutputBuffer;
+      return ToHook<HWC2_PFN_SET_OUTPUT_BUFFER>(SetOutputBuffer);
     case HWC2::FunctionDescriptor::SetPowerMode:
-      return (hwc2_function_pointer_t)SetPowerMode;
+      return ToHook<HWC2_PFN_SET_POWER_MODE>(SetPowerMode);
     case HWC2::FunctionDescriptor::SetVsyncEnabled:
-      return (hwc2_function_pointer_t)SetVsyncEnabled;
+      return ToHook<HWC2_PFN_SET_VSYNC_ENABLED>(SetVsyncEnabled);
     case HWC2::FunctionDescriptor::ValidateDisplay:
-      return (hwc2_function_pointer_t)ValidateDisplay;
+      return ToHook<HWC2_PFN_VALIDATE_DISPLAY>(ValidateDisplay);
+
+    // Display functions (composer 2.2)
+    case HWC2::FunctionDescriptor::GetReadbackBufferAttributes:
+      return ToHook<HWC2_PFN_GET_READBACK_BUFFER_ATTRIBUTES>(
+          GetReadbackBufferAttributes);
+    case HWC2::FunctionDescriptor::SetReadbackBuffer:
+      return ToHook<HWC2_PFN_SET_READBACK_BUFFER>(SetReadbackBuffer);
+    case HWC2::FunctionDescriptor::GetReadbackBufferFence:
+      return ToHook<HWC2_PFN_GET_READBACK_BUFFER_FENCE>(GetReadbackBufferFence);
     case HWC2::FunctionDescriptor::GetRenderIntents:
-      return (hwc2_function_pointer_t)GetRenderIntents;
+      return ToHook<HWC2_PFN_GET_RENDER_INTENTS>(GetRenderIntents);
     case HWC2::FunctionDescriptor::SetColorModeWithRenderIntent:
-      return (hwc2_function_pointer_t)SetColorModeWithRenderIntent;
+      return ToHook<HWC2_PFN_SET_COLOR_MODE_WITH_RENDER_INTENT>(
+          SetColorModeWithRenderIntent);
+
+    // Display functions (composer 2.3)
     case HWC2::FunctionDescriptor::GetDisplayIdentificationData:
-      return (hwc2_function_pointer_t)GetDisplayIdentificationData;
+      return ToHook<HWC2_PFN_GET_DISPLAY_IDENTIFICATION_DATA>(
+          GetDisplayIdentificationData);
     case HWC2::FunctionDescriptor::GetDisplayCapabilities:
-      return (hwc2_function_pointer_t)GetDisplayCapabilities;
+      return ToHook<HWC2_PFN_GET_DISPLAY_CAPABILITIES>(GetDisplayCapabilities);
     case HWC2::FunctionDescriptor::GetDisplayBrightnessSupport:
-      return (hwc2_function_pointer_t)GetDisplayBrightnessSupport;
+      return ToHook<HWC2_PFN_GET_DISPLAY_BRIGHTNESS_SUPPORT>(
+          GetDisplayBrightnessSupport);
     case HWC2::FunctionDescriptor::SetDisplayBrightness:
-      return (hwc2_function_pointer_t)SetDisplayBrightness;
+      return ToHook<HWC2_PFN_SET_DISPLAY_BRIGHTNESS>(SetDisplayBrightness);
+
+    // Display functions (composer 2.4)
     case HWC2::FunctionDescriptor::GetDisplayConnectionType:
-      return (hwc2_function_pointer_t)GetDisplayConnectionType;
+      return ToHook<HWC2_PFN_GET_DISPLAY_CONNECTION_TYPE>(
+          GetDisplayConnectionType);
     case HWC2::FunctionDescriptor::GetDisplayVsyncPeriod:
-      return (hwc2_function_pointer_t)GetDisplayVsyncPeriod;
+      return ToHook<HWC2_PFN_GET_DISPLAY_VSYNC_PERIOD>(GetDisplayVsyncPeriod);
     case HWC2::FunctionDescriptor::SetActiveConfigWithConstraints:
-      return (hwc2_function_pointer_t)SetActiveConfigWithConstraints;
+      return ToHook<HWC2_PFN_SET_ACTIVE_CONFIG_WITH_CONSTRAINTS>(
+          SetActiveConfigWithConstraints);
     case HWC2::FunctionDescriptor::SetAutoLowLatencyMode:
-      return (hwc2_function_pointer_t)SetAutoLowLatencyMode;
+      return ToHook<HWC2_PFN_SET_AUTO_LOW_LATENCY_MODE>(SetAutoLowLatencyMode);
     case HWC2::FunctionDescriptor::GetSupportedContentTypes:
-      return (hwc2_function_pointer_t)GetSupportedContentTypes;
+      return ToHook<HWC2_PFN_GET_SUPPORTED_CONTENT_TYPES>(
+          GetSupportedContentTypes);
     case HWC2::FunctionDescriptor::SetContentType:
-      return (hwc2_function_pointer_t)SetContentType;
+      return ToHook<HWC2_PFN_SET_CONTENT_TYPE>(SetContentType);
+    case HWC2::FunctionDescriptor::GetClientTargetProperty:
+      return ToHook<HWC2_PFN_GET_CLIENT_TARGET_PROPERTY>(
+          GetClientTargetProperty);
 
     // Layer functions
     case HWC2::FunctionDescriptor::SetCursorPosition:
-      return (hwc2_function_pointer_t)SetCursorPosition;
+      return ToHook<HWC2_PFN_SET_CURSOR_POSITION>(SetCursorPosition);
     case HWC2::FunctionDescriptor::SetLayerBlendMode:
-      return (hwc2_function_pointer_t)SetLayerBlendMode;
+      return ToHook<HWC2_PFN_SET_LAYER_BLEND_MODE>(SetLayerBlendMode);
     case HWC2::FunctionDescriptor::SetLayerBuffer:
-      return (hwc2_function_pointer_t)SetLayerBuffer;
+      return ToHook<HWC2_PFN_SET_LAYER_BUFFER>(SetLayerBuffer);
     case HWC2::FunctionDescriptor::SetLayerColor:
-      return (hwc2_function_pointer_t)SetLayerColor;
+      return ToHook<HWC2_PFN_SET_LAYER_COLOR>(SetLayerColor);
+    case HWC2::FunctionDescriptor::SetLayerFloatColor:
+      return ToHook<HWC2_PFN_SET_LAYER_FLOAT_COLOR>(SetLayerFloatColor);
     case HWC2::FunctionDescriptor::SetLayerCompositionType:
-      return (hwc2_function_pointer_t)SetLayerCompositionType;
+      return ToHook<HWC2_PFN_SET_LAYER_COMPOSITION_TYPE>(
+          SetLayerCompositionType);
     case HWC2::FunctionDescriptor::SetLayerDataspace:
-      return (hwc2_function_pointer_t)SetLayerDataspace;
+      return ToHook<HWC2_PFN_SET_LAYER_DATASPACE>(SetLayerDataspace);
     case HWC2::FunctionDescriptor::SetLayerDisplayFrame:
-      return (hwc2_function_pointer_t)SetLayerDisplayFrame;
+      return ToHook<HWC2_PFN_SET_LAYER_DISPLAY_FRAME>(SetLayerDisplayFrame);
     case HWC2::FunctionDescriptor::SetLayerPlaneAlpha:
-      return (hwc2_function_pointer_t)SetLayerPlaneAlpha;
+      return ToHook<HWC2_PFN_SET_LAYER_PLANE_ALPHA>(SetLayerPlaneAlpha);
     case HWC2::FunctionDescriptor::SetLayerSidebandStream:
-      return (hwc2_function_pointer_t)SetLayerSidebandStream;
+      return ToHook<HWC2_PFN_SET_LAYER_SIDEBAND_STREAM>(SetLayerSidebandStream);
     case HWC2::FunctionDescriptor::SetLayerSourceCrop:
-      return (hwc2_function_pointer_t)SetLayerSourceCrop;
+      return ToHook<HWC2_PFN_SET_LAYER_SOURCE_CROP>(SetLayerSourceCrop);
     case HWC2::FunctionDescriptor::SetLayerSurfaceDamage:
-      return (hwc2_function_pointer_t)SetLayerSurfaceDamage;
+      return ToHook<HWC2_PFN_SET_LAYER_SURFACE_DAMAGE>(SetLayerSurfaceDamage);
     case HWC2::FunctionDescriptor::SetLayerTransform:
-      return (hwc2_function_pointer_t)SetLayerTransform;
+      return ToHook<HWC2_PFN_SET_LAYER_TRANSFORM>(SetLayerTransform);
     case HWC2::FunctionDescriptor::SetLayerVisibleRegion:
-      return (hwc2_function_pointer_t)SetLayerVisibleRegion;
+      return ToHook<HWC2_PFN_SET_LAYER_VISIBLE_REGION>(SetLayerVisibleRegion);
     case HWC2::FunctionDescriptor::SetLayerZOrder:
-      return (hwc2_function_pointer_t)SetLayerZOrder;
+      return ToHook<HWC2_PFN_SET_LAYER_Z_ORDER>(SetLayerZOrder);
+
     case HWC2::FunctionDescriptor::Invalid:
     default:
       return nullptr;
   }
 }
 
-// NOLINTEND(cppcoreguidelines-pro-type-cstyle-cast)
+}  // namespace
 
 static int HookDevOpen(const struct hw_module_t *module, const char *name,
                        struct hw_device_t **dev) {
