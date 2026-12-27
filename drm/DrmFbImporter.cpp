@@ -150,6 +150,20 @@ auto DrmFbCachedImporter::GetOrCreateFbId(BufferInfo *bo)
     drm_fd_ = drm_->GetFd();
   }
 
+  // Skip importing buffers outside the DRM device's framebuffer dimension
+  // bounds (e.g. virtio-gpu enforces min_width/min_height = 32, rejecting
+  // 1280x24 status bars and small cursor surfaces with -EINVAL).
+  const auto [min_w, min_h] = drm_->GetMinResolution();
+  const auto [max_w, max_h] = drm_->GetMaxResolution();
+  if ((min_w != 0 && bo->width < min_w) || (min_h != 0 && bo->height < min_h) ||
+      (max_w != 0 && bo->width > max_w) || (max_h != 0 && bo->height > max_h)) {
+    ALOGV(
+        "Buffer %ux%u outside DRM FB bounds [%u..%u]x[%u..%u], skipping FB "
+        "import",
+        bo->width, bo->height, min_w, max_w, min_h, max_h);
+    return {};
+  }
+
   /* Lookup DrmFbIdHandle in cache first. First handle serves as a cache key. */
   GemHandle first_handle = 0;
   auto err = drmPrimeFDToHandle(*drm_fd_, bo->prime_fds[0], &first_handle);
