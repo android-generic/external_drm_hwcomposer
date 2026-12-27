@@ -25,8 +25,6 @@ cc_defaults {
     name: "hwcomposer.drm_defaults",
 
     shared_libs: [
-        "drm_hwcomposer_atom_reporter",
-
         "libbase",
         "libcutils",
         "libdrm",
@@ -40,7 +38,6 @@ cc_defaults {
     ],
 
     static_libs: [
-        "libaidlcommonsupport",
         "libdisplay_info",
         "libmath",
     ],
@@ -58,8 +55,12 @@ cc_defaults {
     cppflags: [
         "-DHAS_LIBDISPLAY_INFO",
         "-DHAS_LZ4",
+        "-DHWC2_INCLUDE_STRINGIFICATION",
+        "-DHWC2_USE_CPP11",
         "-DLOG_TAG=\"drmhwc\"",
     ],
+
+    cpp_std: "gnu++17",
 
     relative_install_path: "hw",
     vendor: true,
@@ -80,6 +81,7 @@ filegroup {
 
         "compositor/CompositionPlanner.cpp",
         "compositor/FlatteningController.cpp",
+        "compositor/FlatteningEventAtomReporter.cpp",
         "compositor/FrameTimeHistory.cpp",
         "compositor/GenericCompositionPlanner.cpp",
         "compositor/GenericLayerMapperCompositionPlanner.cpp",
@@ -128,6 +130,11 @@ filegroup {
         "hwc/HwcDisplayConfigs.cpp",
         "hwc/HwcLayer.cpp",
 
+        "stats/CompositionStatsAtomReporter.cpp",
+        "stats/CountActiveDisplaysReporter.cpp",
+        "stats/DisplayConfigurationResultReporter.cpp",
+        "stats/DisplayHotplugConnectModeDetectedAtomReporter.cpp",
+        "stats/DisplayRefreshRatesChangedAtomReporter.cpp",
         "stats/Stats.cpp",
         "stats/StatsPoller.cpp",
 
@@ -148,113 +155,35 @@ filegroup {
     ],
 }
 
-filegroup {
-    name: "drm_hwcomposer_hwc3",
-    srcs: [
-        "hwc3/Composer.cpp",
-        "hwc3/ComposerClient.cpp",
-        "hwc3/ComposerClientUtils.cpp",
-        "hwc3/DrmHwcThree.cpp",
-    ],
-}
-
-filegroup {
-    name: "drm_hwcomposer_service",
-    srcs: [
-        "hwc3/service.cpp",
-    ],
-}
-
-filegroup {
-    name: "drm_hwcomposer_init_rc",
-    srcs: [
-        "hwc3/hwc3-drm.rc",
-    ],
-}
-
-filegroup {
-    name: "drm_hwcomposer_vintf_manifest",
-    srcs: [
-        "hwc3/hwc3-drm.xml",
-    ],
-}
-
-cc_defaults {
-    name: "android.hardware.composer.hwc3-service.drm.defaults",
-
+// Kept only for compatibility with older Android version. Please do not use!
+cc_library_static {
+    name: "drm_hwcomposer",
+    defaults: ["hwcomposer.drm_defaults"],
     srcs: [
         ":drm_hwcomposer_common",
-        ":drm_hwcomposer_hwc3",
-        ":drm_hwcomposer_service",
-    ],
-
-    defaults: [
-        "hwcomposer.drm_defaults",
-    ],
-
-    shared_libs: [
-        "android.hardware.graphics.composer3-V5-ndk",
-        "libbase",
-        "libbinder_ndk",
-        "liblog",
-        "libutils",
-    ],
-
-    cflags: [
-        "-DUSE_IMAPPER4_METADATA_API",
-        "-Wall",
-        "-Werror",
-        "-Wthread-safety",
+        ":drm_hwcomposer_hwc2",
     ],
 }
 
-cc_binary {
-    name: "android.hardware.composer.hwc3-service.drm",
-
-    defaults: [
-        "android.hardware.composer.hwc3-service.drm.defaults",
-        "sdm_backend",
-    ],
-
-    srcs: ["bufferinfo/legacy/BufferInfoLibdrm.cpp"],
-
-    relative_install_path: "hw",
-    vendor: true,
-
-    vintf_fragments: [":drm_hwcomposer_vintf_manifest"],
-    init_rc: [":drm_hwcomposer_init_rc"],
-}
-
-cc_test {
-    name: "drm_hwcomposer_sdm_device_tests",
-    team: "trendy_team_desktop_display",
-    defaults: [
-        "hwcomposer.drm_defaults",
-        "sdm_backend",
-    ],
+cc_library_shared {
+    name: "hwcomposer.drm",
+    defaults: ["hwcomposer.drm_defaults"],
     srcs: [
         ":drm_hwcomposer_common",
-        "backend/SdmBackendTest.cpp",
+        ":drm_hwcomposer_hwc2",
         "bufferinfo/legacy/BufferInfoLibdrm.cpp",
     ],
-    shared_libs: [
-        "android.hardware.graphics.composer3-V5-ndk",
-        "libbinder_ndk",
+    cflags: ["-DUSE_IMAPPER4_METADATA_API"],
+}
+
+cc_library_shared {
+    name: "hwcomposer.drm_minigbm",
+    defaults: ["hwcomposer.drm_defaults"],
+    srcs: [
+        ":drm_hwcomposer_common",
+        ":drm_hwcomposer_hwc2",
+        "bufferinfo/legacy/BufferInfoMinigbm.cpp",
     ],
-    exclude_shared_libs: [
-        "liblz4",
-    ],
-    static_libs: [
-        "liblz4",
-    ],
-    cflags: [
-        "-DUSE_IMAPPER4_METADATA_API",
-        "-Wall",
-        "-Werror",
-    ],
-    test_config: "backend/SdmBackendTest.xml",
-    test_suites: ["general-tests"],
-    vendor: true,
 }
 
 // Used by hwcomposer.drm_imagination
@@ -279,277 +208,4 @@ filegroup {
 filegroup {
     name: "drm_hwcomposer_platformmediatek",
     srcs: ["bufferinfo/legacy/BufferInfoMaliMediatek.cpp"],
-}
-
-prebuilt_etc {
-    name: "drm_hwcomposer_hwc3_apex_vintf",
-    src: "hwc3/hwc3-drm.xml",
-    sub_dir: "vintf",
-    vendor: true,
-    installable: false,
-}
-
-prebuilt_etc {
-    name: "drm_hwcomposer_hwc3_apex_init_rc",
-    filename_from_src: true,
-    vendor: true,
-    src: ":gen-drm_hwcomposer_hwc3_apex_init_rc",
-}
-
-genrule {
-    name: "gen-drm_hwcomposer_hwc3_apex_init_rc",
-    srcs: ["hwc3/hwc3-drm.rc"],
-    out: ["hwc3-drm.apex.rc"],
-    cmd: "sed " +
-        // Update the binary location to inside the Apex:
-        "-e 's%/vendor/bin/%/apex/com.android.hardware.graphics.composer/bin/%' " +
-        "$(in) > $(out)",
-}
-
-filegroup {
-    name: "drm_hwcomposer_hwc3_apex_file_contexts",
-    srcs: [
-        "hwc3/hwc3-apex-file-contexts",
-    ],
-}
-
-filegroup {
-    name: "drm_hwcomposer_hwc3_apex_manifest",
-    srcs: [
-        "hwc3/hwc3-apex-manifest.json",
-    ],
-}
-
-apex {
-    name: "com.android.hardware.graphics.composer.drm_hwcomposer",
-    key: "com.android.hardware.key",
-    certificate: ":com.android.hardware.certificate",
-    file_contexts: ":drm_hwcomposer_hwc3_apex_file_contexts",
-    manifest: ":drm_hwcomposer_hwc3_apex_manifest",
-    vendor: true,
-    updatable: false,
-    soc_specific: true,
-    binaries: [
-        "android.hardware.composer.hwc3-service.drm",
-    ],
-    prebuilts: [
-        "drm_hwcomposer_hwc3_apex_init_rc",
-        "drm_hwcomposer_hwc3_apex_vintf",
-    ],
-}
-
-cc_test_host {
-    name: "drm_hwcomposer_unittests",
-    srcs: [
-        "backend/Backend.cpp",
-        "backend/ClientBackend.cpp",
-        "backend/GenericBackend.cpp",
-        "backend/SdmBackend.cpp",
-        "backend/sdm/SdmAtomicStateManager.cpp",
-        "backend/sdm/SdmAtomicStateManagerTest.cpp",
-        "backend/sdm/SdmCompositionPlanner.cpp",
-        "backend/sdm/SdmCompositionPlannerTest.cpp",
-        "backend/sdm/SdmDisplayCapabilities.cpp",
-        "backend/sdm/SdmDisplayCapabilitiesTest.cpp",
-        "backend/sdm/SdmHotplugHandler.cpp",
-        "backend/sdm/SdmHotplugHandlerTest.cpp",
-        "backend/sdm/SdmToConnectorMapper.cpp",
-        "backend/sdm/sdm_error.cpp",
-        "backend/sdm/stubs/sdm_stubs.cpp",
-        "bufferinfo/BufferInfoGetter.cpp",
-        "bufferinfo/BufferInfoGetterTest.cpp",
-        "bufferinfo/GrallocBufferCache.cpp",
-        "bufferinfo/GrallocBufferCacheTest.cpp",
-        "compositor/CompositionPlanner.cpp",
-        "compositor/CompositorTestUtils.cpp",
-        "compositor/FlatteningController.cpp",
-        "compositor/FlatteningControllerTests.cpp",
-        "compositor/FlatteningEventAtomReporter.cpp",
-        "compositor/FrameTimeHistory.cpp",
-        "compositor/FrameTimeHistoryTest.cpp",
-        "compositor/GenericCompositionPlanner.cpp",
-        "compositor/GenericLayerMapperCompositionPlanner.cpp",
-        "compositor/GenericLayerMapperCompositionPlannerTest.cpp",
-        "compositor/HdcpController.cpp",
-        "compositor/HdcpControllerTest.cpp",
-        "compositor/IntelMappingValidator.cpp",
-        "compositor/IntelMappingValidatorTest.cpp",
-        "compositor/LayerToPlaneJoiningPlan.cpp",
-        "compositor/MtkMappingValidator.cpp",
-        "compositor/MtkMappingValidatorTest.cpp",
-        "compositor/PresentedCompositionCache.cpp",
-        "compositor/ShortCircuitor.cpp",
-        "compositor/ShortCircuitorTest.cpp",
-        "compositor/mapper/CursorLayerMapper.cpp",
-        "compositor/mapper/CursorLayerMapperTest.cpp",
-        "compositor/mapper/ForceClientCompositionLayerMapper.cpp",
-        "compositor/mapper/ForceClientCompositionLayerMapperTest.cpp",
-        "compositor/mapper/HolePunchUnderlayMapper.cpp",
-        "compositor/mapper/HolePunchUnderlayMapperTest.cpp",
-        "compositor/mapper/LayerCachingMapper.cpp",
-        "compositor/mapper/LayerCachingMapperTest.cpp",
-        "compositor/mapper/LeftoverLayerMapper.cpp",
-        "compositor/mapper/LeftoverLayerMapperTest.cpp",
-        "compositor/mapper/MapperUtils.cpp",
-        "compositor/mapper/MapperUtilsTest.cpp",
-        "compositor/mapper/UnderlayMapper.cpp",
-        "compositor/mapper/UnderlayMapperTest.cpp",
-        "drm/DrmAtomicCommitSink.cpp",
-        "drm/DrmAtomicStateManager.cpp",
-        "drm/DrmAtomicStateManagerTest.cpp",
-        "drm/DrmColorOp.cpp",
-        "drm/DrmConnector.cpp",
-        "drm/DrmCrtc.cpp",
-        "drm/DrmDevice.cpp",
-        "drm/DrmDisplayPipeline.cpp",
-        "drm/DrmDisplayPipelineTest.cpp",
-        "drm/DrmEncoder.cpp",
-        "drm/DrmFbImporter.cpp",
-        "drm/DrmHwc.cpp",
-        "drm/DrmHwcTest.cpp",
-        "drm/DrmMode.cpp",
-        "drm/DrmPlane.cpp",
-        "drm/DrmProperty.cpp",
-        "drm/DrmPropertyTest.cpp",
-        "drm/ResourceManager.cpp",
-        "drm/UEventListener.cpp",
-        "drm/VSyncWorker.cpp",
-        "early_animation/EarlyBootAnimation.cpp",
-        "early_animation/EarlyBootAnimationTest.cpp",
-        "hwc/HwcBufferCache.cpp",
-        "hwc/HwcBufferCacheTest.cpp",
-        "hwc/HwcDisplay.cpp",
-        "hwc/HwcDisplayConfigs.cpp",
-        "hwc/HwcDisplayConfigsGeneratorTest.cpp",
-        "hwc/HwcDisplayTest.cpp",
-        "hwc/HwcLayer.cpp",
-        "hwc/HwcWritebackTest.cpp",
-        "stats/CompositionStatsAtomReporter.cpp",
-        "stats/CountActiveDisplaysReporter.cpp",
-        "stats/DisplayConfigurationResultReporter.cpp",
-        "stats/DisplayHotplugConnectModeDetectedAtomReporter.cpp",
-        "stats/DisplayRefreshRatesChangedAtomReporter.cpp",
-        "stats/Stats.cpp",
-        "stats/StatsTest.cpp",
-        "tests/backend_test_stub.cpp",
-        "tests/host_test_stubs.cpp",
-        "utils/BacklightController.cpp",
-        "utils/BacklightControllerTest.cpp",
-        "utils/ColorUtil.cpp",
-        "utils/ColorUtilTest.cpp",
-        "utils/LibdisplayEdidWrapper.cpp",
-        "utils/LibdisplayEdidWrapperTest.cpp",
-        "utils/SlruCacheTest.cpp",
-        "utils/SysfsBacklightController.cpp",
-        "utils/SysfsBacklightControllerTest.cpp",
-        "utils/TestUtils.cpp",
-        "utils/TestUtilsTest.cpp",
-        "utils/fd.cpp",
-        "utils/properties.cpp",
-    ],
-    static_libs: [
-        "android.hardware.graphics.common-V5-ndk",
-        "android.hardware.graphics.common@1.0",
-        "android.hardware.graphics.common@1.1",
-        "android.hardware.graphics.common@1.2",
-        "libbase",
-        "libcutils",
-        "libdrm",
-        "libgmock",
-        "libgtest",
-        "libhidlbase",
-        "liblog",
-        "liblz4",
-        "libmath",
-        "libui-types",
-        "libutils",
-    ],
-    shared_libs: [
-        "libhardware",
-    ],
-    header_libs: [
-        "drm_hwcomposer_sdm_stub_headers",
-    ],
-    cflags: [
-        "-Wall",
-        "-Werror",
-        "-Wthread-safety",
-    ],
-    cppflags: [
-        "-DHAS_LZ4",
-        "-D__INTRODUCED_IN(x)=",
-    ],
-    target: {
-        host: {
-            include_dirs: [
-                "bionic/libc/kernel/uapi",
-                "bionic/libc/kernel/uapi/drm",
-                "external/drm_hwcomposer/backend/sdm/stubs/include",
-                "system/core/libsync/include",
-            ],
-        },
-    },
-}
-
-soong_config_module_type {
-    name: "drm_hwcomposer_atom_reporter_library",
-    module_type: "cc_library",
-    config_namespace: "DRMHWC",
-    variables: [
-        "atom_reporter",
-    ],
-    properties: [
-        "shared_libs",
-        "srcs",
-    ],
-}
-
-soong_config_string_variable {
-    name: "atom_reporter",
-    values: ["desktop"],
-}
-
-drm_hwcomposer_atom_reporter_library {
-    name: "drm_hwcomposer_atom_reporter",
-    srcs: [
-        "compositor/FlatteningController.cpp",
-    ],
-    shared_libs: [
-        "libbase",
-        "libc++",
-        "libdrm",
-        "libhardware",
-        "liblog",
-        "libui",
-    ],
-    soong_config_variables: {
-        atom_reporter: {
-            desktop: {
-                srcs: [
-                    "compositor/FlatteningEventAtomReporterDesktop.cpp",
-                    "stats/CompositionStatsAtomReporterDesktop.cpp",
-                    "stats/CountActiveDisplaysReporterDesktop.cpp",
-                    "stats/DisplayConfigurationResultReporterDesktop.cpp",
-                    "stats/DisplayHotplugConnectModeDetectedAtomReporterDesktop.cpp",
-                    "stats/DisplayRefreshRatesChangedAtomReporterDesktop.cpp",
-                ],
-                shared_libs: [
-                    "android.frameworks.stats-V2-ndk",
-                    "libbinder_ndk",
-                    "libdesktopatoms",
-                ],
-            },
-            conditions_default: {
-                srcs: [
-                    "compositor/FlatteningEventAtomReporter.cpp",
-                    "stats/CompositionStatsAtomReporter.cpp",
-                    "stats/CountActiveDisplaysReporter.cpp",
-                    "stats/DisplayConfigurationResultReporter.cpp",
-                    "stats/DisplayHotplugConnectModeDetectedAtomReporter.cpp",
-                    "stats/DisplayRefreshRatesChangedAtomReporter.cpp",
-                ],
-            },
-        },
-    },
-    vendor: true,
 }
