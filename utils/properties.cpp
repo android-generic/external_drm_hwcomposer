@@ -478,6 +478,10 @@ auto Properties::GetPrimaryDisplay() -> std::string {
 }
 
 auto Properties::ForceMode() -> std::string {
+  auto mode = GetStringProperty("vendor.hwc.drm.force_mode", "");
+  if (!mode.empty()) {
+    return mode;
+  }
   return GetStringProperty("debug.drm.mode.force", "");
 }
 

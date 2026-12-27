@@ -160,8 +160,9 @@ class Properties {
   static auto GetPrimaryDisplay() -> std::string;
 
   /*
-   * Force a display mode (<xres>x<yres>[@<refreshrate>]) via
-   * debug.drm.mode.force.
+   * Force a display mode (<xres>x<yres>[@<refreshrate>]). Checks
+   * vendor.hwc.drm.force_mode first and falls back to debug.drm.mode.force
+   * for backward compatibility.
    */
   static auto ForceMode() -> std::string;
 };
