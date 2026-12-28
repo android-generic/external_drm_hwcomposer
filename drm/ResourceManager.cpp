@@ -244,7 +244,7 @@ void ResourceManager::Init() {
   }
 
   // Could be a valid path or it can have at the end of it the wildcard %
-  // which means that it will try open all devices until an error is met.
+  // which means that it will try open all devices.
   std::string path_pattern = Properties::GetDevicePath();
   if (path_pattern.empty()) {
     path_pattern = "/dev/dri/card%";
@@ -279,13 +279,14 @@ void ResourceManager::Init() {
     }
   } else {
     path_pattern.resize(path_pattern.size() - 1);
-    for (int idx = 0;; ++idx) {
+    constexpr int kMaxDrmCards = 64;
+    for (int idx = 0; idx < kMaxDrmCards; ++idx) {
       std::ostringstream path;
       path << path_pattern << idx;
 
       struct stat buf {};
       if (stat(path.str().c_str(), &buf) != 0)
-        break;
+        continue;
 
       // Use base_drm_index + new_drms.size() rather than raw card<idx> so
       // pre-seeded test devices and non-KMS nodes (e.g. vgem/ivpu on card0)
