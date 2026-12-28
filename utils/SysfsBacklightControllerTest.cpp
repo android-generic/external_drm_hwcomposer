@@ -21,6 +21,7 @@
 
 #include <condition_variable>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -601,6 +602,29 @@ TEST_F(SysfsBacklightControllerTest, SetSameBrightnessWritesOnce) {
   bl.bl->Flush();
   EXPECT_EQ(bl.fake->BrightnessWrites(), 2);
   EXPECT_EQ(bl.fake->BrightnessVal(), "24");
+}
+
+TEST_F(SysfsBacklightControllerTest, RejectsNonPositiveMaxBrightness) {
+  TestSysfsBacklightController zero("bl-0", true, 0, 0, true);
+  EXPECT_EQ(zero.bl, nullptr);
+
+  TestSysfsBacklightController negative("bl-0", true, -10, 0, true);
+  EXPECT_EQ(negative.bl, nullptr);
+}
+
+TEST_F(SysfsBacklightControllerTest, SupportsFullIntRangeMaxBrightness) {
+  static constexpr int kIntMax = std::numeric_limits<int>::max();
+  TestSysfsBacklightController bl("bl-0", true, kIntMax, 0, true);
+  ASSERT_NE(bl.bl, nullptr);
+  ASSERT_NE(bl.fake, nullptr);
+
+  EXPECT_TRUE(bl.bl->SetBrightness(0.0F));
+  bl.bl->Flush();
+  EXPECT_EQ(bl.fake->BrightnessVal(), "1");
+
+  EXPECT_TRUE(bl.bl->SetBrightness(1.0F));
+  bl.bl->Flush();
+  EXPECT_EQ(bl.fake->BrightnessVal(), std::to_string(kIntMax));
 }
 
 }  // namespace android::drm_hwcomposer

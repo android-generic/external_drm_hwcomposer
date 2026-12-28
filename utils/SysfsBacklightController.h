@@ -75,7 +75,7 @@ class SysfsBacklightController : public BacklightController {
   };
 
   SysfsBacklightController(std::string name, std::string path, bool powered,
-                           float max, bool hw_handles_encoding,
+                           int max, bool hw_handles_encoding,
                            std::unique_ptr<BacklightFileInterface> file_intf,
                            FenceWaitFn fence_wait)
       : name_(std::move(name)),
@@ -94,7 +94,7 @@ class SysfsBacklightController : public BacklightController {
   std::string name_;
   std::string sysfs_path_;
   bool powered_;
-  float max_;
+  int max_;
   bool hw_handles_encoding_;
   std::optional<int> last_brightness_;
   std::unique_ptr<BacklightFileInterface> file_intf_;

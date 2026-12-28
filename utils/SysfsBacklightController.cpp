@@ -28,10 +28,10 @@
 #include <sync/sync.h>
 #include <utils/Trace.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -144,9 +144,9 @@ auto SysfsBacklightController::CreateInstanceFromName(
           file_contents.c_str(), max_brightness_path.c_str(), errno);
     return nullptr;
   }
-  if (max >= static_cast<int>(std::numeric_limits<float>::max()) - 1) {
-    ALOGE("Max brightness is too large (%s) from %s (%d)",
-          file_contents.c_str(), max_brightness_path.c_str(), errno);
+  if (max <= 0) {
+    ALOGE("Invalid max brightness (%s) from %s", file_contents.c_str(),
+          max_brightness_path.c_str());
     return nullptr;
   }
 
@@ -169,9 +169,8 @@ auto SysfsBacklightController::CreateInstanceFromName(
         hw_handles_encoding ? "hw" : "hal applies");
 
   return std::unique_ptr<SysfsBacklightController>(
-      new SysfsBacklightController(name, path.str(), powered,
-                                   static_cast<float>(max), hw_handles_encoding,
-                                   std::move(file_intf),
+      new SysfsBacklightController(name, path.str(), powered, max,
+                                   hw_handles_encoding, std::move(file_intf),
                                    std::move(fence_wait)));
 }
 
@@ -296,9 +295,12 @@ void SysfsBacklightController::ApplyBrightness(
     powered_ = true;
   }
 
-  float val = hw_handles_encoding_ ? *brightness : HlgOetf(*brightness);
+  const float val = std::clamp(hw_handles_encoding_ ? *brightness
+                                                    : HlgOetf(*brightness),
+                               kMin, kMax);
 
-  int normalized = 1 + static_cast<int>((max_ - 1) * val);
+  int normalized = 1 + static_cast<int>(static_cast<double>(max_ - 1) *
+                                        static_cast<double>(val));
   ALOGV("Set brightness to %f (signal=%f/value=%d)", *brightness, val,
         normalized);
   if (last_brightness_ == normalized) {
